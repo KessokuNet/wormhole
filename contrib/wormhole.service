@@ -1,0 +1,15 @@
+[Unit]
+Description=Wormhole relay server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=cappy
+WorkingDirectory=/etc/pki/wormhole
+EnvironmentFile=-/etc/sysconfig/wormhole
+ExecStart=/usr/local/bin/wormhole server
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

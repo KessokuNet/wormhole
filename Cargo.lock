@@ -2006,6 +2006,8 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "compio",
+ "compio-driver",
+ "compio-runtime",
  "futures-util",
  "stable-eyre",
  "tracing",

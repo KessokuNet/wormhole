@@ -5,7 +5,7 @@ mod server;
 mod token;
 
 use clap::{Parser, Subcommand};
-use stable_eyre::eyre::Result;
+use stable_eyre::eyre::{self, Result};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -54,21 +54,52 @@ enum Command {
     },
 }
 
-#[compio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     stable_eyre::install()?;
     init_tracing();
 
     let cli = Cli::parse();
+    let result = build_runtime()?.block_on(async move {
+        match cli.command {
+            Command::Server(args) => server::run(args).await?,
+            Command::Client(args) => client::run(args).await?,
+            Command::Key { command } => key::run(command)?,
+            Command::Token { command } => token::run(command)?,
+        }
+        Ok::<(), stable_eyre::eyre::Report>(())
+    });
+    result
+}
 
-    match cli.command {
-        Command::Server(args) => server::run(args).await?,
-        Command::Client(args) => client::run(args).await?,
-        Command::Key { command } => key::run(command)?,
-        Command::Token { command } => token::run(command)?,
+fn build_runtime() -> Result<compio_runtime::Runtime> {
+    let mut builder = compio_runtime::Runtime::builder();
+    if let Ok(value) = std::env::var("WORMHOLE_EVENT_INTERVAL") {
+        let interval: usize = value
+            .trim()
+            .parse()
+            .map_err(|_| eyre::eyre!("invalid WORMHOLE_EVENT_INTERVAL: {value}"))?;
+        builder.event_interval(interval);
     }
-
-    Ok(())
+    let mut proactor = compio_driver::ProactorBuilder::new();
+    if let Ok(driver) = std::env::var("WORMHOLE_DRIVER") {
+        match driver.trim() {
+            "poll" | "polling" => {
+                proactor.driver_type(compio_driver::DriverType::Poll);
+            }
+            "uring" | "io-uring" | "io_uring" => {
+                proactor.driver_type(compio_driver::DriverType::IoUring);
+            }
+            _ => return Err(eyre::eyre!("invalid WORMHOLE_DRIVER: {driver}")),
+        }
+    }
+    if std::env::var("WORMHOLE_COOP_TASKRUN").is_ok_and(|v| v.trim() == "1") {
+        proactor.coop_taskrun(true);
+    }
+    if std::env::var("WORMHOLE_SINGLE_ISSUER").is_ok_and(|v| v.trim() == "1") {
+        proactor.single_issuer(true);
+    }
+    builder.with_proactor(proactor);
+    Ok(builder.build()?)
 }
 
 /// Default log filter used when `RUST_LOG` is unset or invalid.

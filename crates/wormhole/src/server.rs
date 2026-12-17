@@ -11,6 +11,15 @@ use wormhole_core::quic;
 
 use crate::pem::load_cert_key;
 
+const TRANSPORT_BIND_ENV: &str = "WORMHOLE_TRANSPORT_BIND";
+const BACKEND_ENV: &str = "WORMHOLE_BACKEND";
+const TLS_CERT_ENV: &str = "WORMHOLE_TLS_CERT";
+const TLS_KEY_ENV: &str = "WORMHOLE_TLS_KEY";
+const TOKEN_KEY_ENV: &str = "WORMHOLE_TOKEN_KEY";
+const TOKEN_ISSUER_ENV: &str = "WORMHOLE_TOKEN_ISSUER";
+const TOKEN_AUDIENCE_ENV: &str = "WORMHOLE_TOKEN_AUDIENCE";
+const DEFAULT_LISTEN_IP_ENV: &str = "WORMHOLE_DEFAULT_LISTEN_IP";
+
 #[derive(Debug, Args)]
 pub struct ServerArgs {
     /// QUIC transport listen address (UDP)
@@ -18,6 +27,7 @@ pub struct ServerArgs {
     /// This is the tunnel's only reserved port. It is not a forwarded
     /// service port.
     #[arg(
+        env = TRANSPORT_BIND_ENV,
         long = "transport-bind",
         alias = "bind-transport",
         default_value = "127.0.0.1:4433",
@@ -26,6 +36,7 @@ pub struct ServerArgs {
     transport_bind: SocketAddr,
     /// Forwarding backend: `quic-userspace` or `xdp-ebpf`
     #[arg(
+        env = BACKEND_ENV,
         long = "backend",
         default_value = "quic-userspace",
         value_name = "BACKEND"
@@ -37,12 +48,12 @@ pub struct ServerArgs {
     /// instead of a fresh self-signed one per process. The
     /// certificate should name the host clients dial, for example
     /// one written by `wormhole key generate`.
-    #[arg(long = "tls-cert", value_name = "PATH", requires = "tls_key")]
+    #[arg(env = TLS_CERT_ENV, long = "tls-cert", value_name = "PATH", requires = "tls_key")]
     tls_cert: Option<PathBuf>,
     /// TLS private key file (PEM) for the QUIC transport
     ///
     /// Must be given together with `--tls-cert`.
-    #[arg(long = "tls-key", value_name = "PATH", requires = "tls_cert")]
+    #[arg(env = TLS_KEY_ENV, long = "tls-key", value_name = "PATH", requires = "tls_cert")]
     tls_key: Option<PathBuf>,
     /// Token signing public key file (PEM) required from clients
     ///
@@ -50,20 +61,20 @@ pub struct ServerArgs {
     /// matching private key (see `wormhole token mint`), and the
     /// server binds only the publish rules the token authorizes.
     /// Without it, any client may publish any port.
-    #[arg(long = "token-key", value_name = "PATH")]
+    #[arg(env = TOKEN_KEY_ENV, long = "token-key", value_name = "PATH")]
     token_key: Option<PathBuf>,
     /// Required token issuer (`iss` claim)
-    #[arg(long = "token-issuer", default_value = crypto::DEFAULT_TOKEN_ISSUER)]
+    #[arg(env = TOKEN_ISSUER_ENV, long = "token-issuer", default_value = crypto::DEFAULT_TOKEN_ISSUER)]
     token_issuer: String,
     /// Required token audience (`aud` claim)
-    #[arg(long = "token-audience", default_value = crypto::DEFAULT_TOKEN_AUDIENCE)]
+    #[arg(env = TOKEN_AUDIENCE_ENV, long = "token-audience", default_value = crypto::DEFAULT_TOKEN_AUDIENCE)]
     token_audience: String,
     /// Listen IP for forwarded ports whose publish rule names none
     ///
     /// A publish rule without a listen IP binds `0.0.0.0` by default.
     /// Set this, for example to `127.0.0.1`, to bind that address
     /// instead. Rules that name a listen IP explicitly are unaffected.
-    #[arg(long = "default-listen-ip", value_name = "IP")]
+    #[arg(env = DEFAULT_LISTEN_IP_ENV, long = "default-listen-ip", value_name = "IP")]
     default_listen_ip: Option<IpAddr>,
 }
 

@@ -309,44 +309,65 @@ python3 -m http.server 3000 --bind
 # Node B
 ```
 
-### Run Node A as a systemd user service
+### Run Node A as a systemd service
 
-On the bastion, run the relay under systemd user service management
-so it restarts on failure and starts at boot. Create
-`~/.config/systemd/user/wormhole.service`:
-
-```ini
-[Unit]
-Description=Wormhole relay server
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-WorkingDirectory=%h
-ExecStart=%h/wormhole server --token-key token.pub --tls-cert wormhole.crt --tls-key wormhole.key --default-listen-ip 0.0.0.0 --transport-bind 0.0.0.0:4433
-Restart=on-failure
-RestartSec=2
-StandardOutput=append:%h/wormhole.log
-StandardError=append:%h/wormhole.log
-
-[Install]
-WantedBy=default.target
-```
-
-Then enable it, including lingering so the service runs without an
-active login session:
+On the bastion, install the binary and credentials in system
+locations and run the relay as a system service, so it restarts on
+failure and starts at boot:
 
 ```sh
-loginctl enable-linger "$USER"
-systemctl --user daemon-reload
-systemctl --user enable --now wormhole
-systemctl --user status wormhole
-tail -f ~/wormhole.log
+# Built binary, from the repo root on a build machine:
+scp target/release/wormhole $relay_host:/tmp/wormhole
+ssh $relay_host sudo install -m 0755 /tmp/wormhole /usr/local/bin/wormhole
+
+# Credentials directory (certificates and the token public key):
+sudo install -d -o "$USER" -g "$USER" -m 0750 /etc/pki/wormhole
+sudo cp wormhole.crt token.pub /etc/pki/wormhole/
+sudo cp wormhole.key /etc/pki/wormhole/wormhole.key
+sudo chown "$USER":"$USER" /etc/pki/wormhole/*
+sudo chmod 0600 /etc/pki/wormhole/wormhole.key
 ```
 
-A system unit in `/etc/systemd/system` may fail to execute a binary
-from a home directory on SELinux hosts. The user unit runs in the
-user domain, where the binary and credential files already live.
+On SELinux hosts, files copied out of a home directory keep their
+home context, which system services cannot execute or read. Relabel
+after copying:
+
+```sh
+sudo restorecon -R /etc/pki/wormhole /usr/local/bin/wormhole
+```
+
+Server configuration lives in `/etc/sysconfig/wormhole`, which the
+unit loads through `EnvironmentFile`. The leading `-` makes the
+file optional: without it the server uses its built-in defaults.
+
+```sh
+WORMHOLE_TRANSPORT_BIND=0.0.0.0:4433
+WORMHOLE_TLS_CERT=/etc/pki/wormhole/wormhole.crt
+WORMHOLE_TLS_KEY=/etc/pki/wormhole/wormhole.key
+WORMHOLE_TOKEN_KEY=/etc/pki/wormhole/token.pub
+WORMHOLE_DEFAULT_LISTEN_IP=0.0.0.0
+```
+
+Install the shipped unit from `contrib/wormhole.service` (adjust
+`User=` to the account that owns the credential files):
+
+```sh
+sudo install -m 0644 contrib/wormhole.service /etc/systemd/system/wormhole.service
+```
+
+Then enable it:
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now wormhole
+systemctl status wormhole
+sudo journalctl -u wormhole -f
+```
+
+Edit `/etc/sysconfig/wormhole` and run
+`sudo systemctl restart wormhole` to apply changes; every
+`wormhole server` flag has a `WORMHOLE_…` env var (see
+`wormhole server --help`).
 
 ## Notes
 

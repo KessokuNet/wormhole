@@ -12,6 +12,7 @@ use wormhole_core::quic;
 
 const RELAY_ADDR_ENV: &str = "WORMHOLE_RELAY_ADDR";
 const TOKEN_ENV: &str = "WORMHOLE_TOKEN";
+const TLS_CA_ENV: &str = "WORMHOLE_TLS_CA";
 
 #[derive(Debug, Args)]
 pub struct ClientArgs {
@@ -39,7 +40,7 @@ pub struct ClientArgs {
     /// file itself: it acts as its own trust root. Certificates
     /// come from `wormhole key generate` / `generate-ca`, or from
     /// external tooling such as OpenSSL.
-    #[arg(long = "tls-ca", value_name = "PATH")]
+    #[arg(env = TLS_CA_ENV, long = "tls-ca", value_name = "PATH")]
     tls_ca: Vec<PathBuf>,
     /// JWT for the relay server, minted with `wormhole token mint`
     ///

@@ -623,7 +623,13 @@ async fn handle_server_connection(
     let mut subject: Option<String> = None;
     if let Some(config) = &auth {
         let verified = match presented {
-            Some(Some(jwt)) => verify_token(jwt, config).ok(),
+            Some(Some(jwt)) => match verify_token(jwt, config) {
+                Ok(claims) => Some(claims),
+                Err(error) => {
+                    warn!(%error, remote = %remote, "token verification failed");
+                    None
+                }
+            },
             _ => None,
         };
         match verified {

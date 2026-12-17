@@ -4,7 +4,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
 use clap::Args;
-use stable_eyre::eyre::Result;
+use stable_eyre::eyre::{Result, eyre};
 use wormhole_core::backends::{BackendKind, ForwardingBackend, ForwardingBackendTrait};
 use wormhole_core::crypto;
 use wormhole_core::quic;
@@ -95,11 +95,23 @@ pub async fn run(args: ServerArgs) -> Result<()> {
     tracing::info!(local_addr = %endpoint.local_addr()?, "QUIC transport endpoint ready");
 
     let auth = match &token_key {
-        Some(path) => Some(crypto::TokenConfig {
-            public_key_pem: std::fs::read_to_string(path)?,
-            issuer: token_issuer,
-            audience: token_audience,
-        }),
+        Some(path) => {
+            let public_key_pem = std::fs::read_to_string(path)?;
+            // Catch the common mix-up at startup: the verification
+            // key must be the public half (token.pub), not the
+            // signing private key (token.key).
+            if public_key_pem.contains("PRIVATE KEY") {
+                return Err(eyre!(
+                    "--token-key {} is a private key file; pass the public key file instead",
+                    path.display()
+                ));
+            }
+            Some(crypto::TokenConfig {
+                public_key_pem,
+                issuer: token_issuer,
+                audience: token_audience,
+            })
+        }
         None => {
             tracing::warn!("token authentication disabled: any client may publish any port");
             None

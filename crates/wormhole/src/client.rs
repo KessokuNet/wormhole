@@ -51,12 +51,13 @@ pub struct ClientArgs {
     /// Local QUIC transport bind address (UDP)
     ///
     /// This is only the local socket for the outbound QUIC connection;
-    /// it defaults to an ephemeral port and is not a forwarded service
-    /// port. Forwarded ports are configured with --publish.
+    /// it defaults to an ephemeral port on the unspecified address and
+    /// is not a forwarded service port. Forwarded ports are configured
+    /// with --publish.
     #[arg(
         long = "transport-bind",
         alias = "bind-transport",
-        default_value = "127.0.0.1:0",
+        default_value = "0.0.0.0:0",
         value_name = "ADDR"
     )]
     transport_bind: SocketAddr,

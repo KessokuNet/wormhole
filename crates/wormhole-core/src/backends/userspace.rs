@@ -9,10 +9,11 @@
 //! closes. A UDP flow with no traffic for [`FLOW_IDLE_TIMEOUT`] expires
 //! on both sides.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::{Bytes, BytesMut};
@@ -216,10 +217,10 @@ async fn connect_once(
         ));
     }
 
-    let rules = Arc::new(rules.to_vec());
+    let rules = Rc::new(rules.to_vec());
     let tasks = vec![
-        spawn(run_client_streams(connection.clone(), Arc::clone(&rules))),
-        spawn(run_client_datagrams(connection.clone(), Arc::clone(&rules))),
+        spawn(run_client_streams(connection.clone(), Rc::clone(&rules))),
+        spawn(run_client_datagrams(connection.clone(), Rc::clone(&rules))),
     ];
 
     connection.closed().await;
@@ -296,13 +297,13 @@ async fn exchange_publish_rules(
 
 /// Accept forwarded TCP streams from the relay server, dial each rule's
 /// target, and copy bytes in both directions.
-async fn run_client_streams(connection: Connection, rules: Arc<Vec<Publish>>) {
+async fn run_client_streams(connection: Connection, rules: Rc<Vec<Publish>>) {
     loop {
         let (send, mut recv) = match connection.accept_bi().await {
             Ok(streams) => streams,
             Err(_) => break,
         };
-        let rules = Arc::clone(&rules);
+        let rules = Rc::clone(&rules);
         spawn(async move {
             let header = match read_line(&mut recv).await {
                 Ok(line) => line,
@@ -347,14 +348,14 @@ async fn run_client_streams(connection: Connection, rules: Arc<Vec<Publish>>) {
 /// One client-side UDP flow: a connected socket to a rule's target,
 /// kept alive by traffic in either direction.
 struct ClientFlow {
-    socket: Arc<UdpSocket>,
+    socket: Rc<UdpSocket>,
     last_seen: Instant,
 }
 
 /// Receive forwarded UDP datagrams from the relay server, route each to
 /// the socket for its flow, and create flows on first sight.
-async fn run_client_datagrams(connection: Connection, rules: Arc<Vec<Publish>>) {
-    let flows: Arc<Mutex<HashMap<u32, ClientFlow>>> = Arc::new(Mutex::new(HashMap::new()));
+async fn run_client_datagrams(connection: Connection, rules: Rc<Vec<Publish>>) {
+    let flows: Rc<RefCell<HashMap<u32, ClientFlow>>> = Rc::new(RefCell::new(HashMap::new()));
 
     loop {
         let data = match connection.recv_datagram().await {
@@ -385,10 +386,10 @@ async fn run_client_datagrams(connection: Connection, rules: Arc<Vec<Publish>>) 
 
         prune_client_flows(&flows);
         let socket = {
-            let mut flows = flows.lock().expect("client flow lock poisoned");
+            let mut flows = flows.borrow_mut();
             if let Some(flow) = flows.get_mut(&flow_id) {
                 flow.last_seen = Instant::now();
-                Some(Arc::clone(&flow.socket))
+                Some(Rc::clone(&flow.socket))
             } else {
                 None
             }
@@ -403,27 +404,28 @@ async fn run_client_datagrams(connection: Connection, rules: Arc<Vec<Publish>>) 
                         continue;
                     }
                 };
-                let socket = Arc::new(connected);
-                flows.lock().expect("client flow lock poisoned").insert(
+                let socket = Rc::new(connected);
+                flows.borrow_mut().insert(
                     flow_id,
                     ClientFlow {
-                        socket: Arc::clone(&socket),
+                        socket: Rc::clone(&socket),
                         last_seen: Instant::now(),
                     },
                 );
                 trace!(rule_id, flow_id, target = %rule.target_host, "new UDP flow to local service");
                 spawn_client_udp_replies(
                     connection.clone(),
-                    Arc::clone(&flows),
+                    Rc::clone(&flows),
                     rule_id,
                     flow_id,
-                    Arc::clone(&socket),
+                    Rc::clone(&socket),
                 );
                 socket
             }
         };
 
-        let BufResult(res, _) = socket.send(Bytes::copy_from_slice(payload)).await;
+        let payload = data.slice_ref(payload);
+        let BufResult(res, _) = socket.send(payload).await;
         if let Err(error) = res {
             warn!(rule_id, flow_id, %error, "failed to forward UDP datagram to local service");
         }
@@ -434,17 +436,18 @@ async fn run_client_datagrams(connection: Connection, rules: Arc<Vec<Publish>>) 
 /// Ends the flow when it has been idle for [`FLOW_IDLE_TIMEOUT`].
 fn spawn_client_udp_replies(
     connection: Connection,
-    flows: Arc<Mutex<HashMap<u32, ClientFlow>>>,
+    flows: Rc<RefCell<HashMap<u32, ClientFlow>>>,
     rule_id: u32,
     flow_id: u32,
-    socket: Arc<UdpSocket>,
+    socket: Rc<UdpSocket>,
 ) {
     spawn(async move {
+        let mut buf = Vec::with_capacity(65535);
         loop {
             let remaining = {
-                let flows = flows.lock().expect("client flow lock poisoned");
+                let flows = flows.borrow();
                 match flows.get(&flow_id) {
-                    Some(flow) if Arc::ptr_eq(&flow.socket, &socket) => FLOW_IDLE_TIMEOUT
+                    Some(flow) if Rc::ptr_eq(&flow.socket, &socket) => FLOW_IDLE_TIMEOUT
                         .checked_sub(flow.last_seen.elapsed())
                         .unwrap_or_default(),
                     _ => break,
@@ -454,10 +457,10 @@ fn spawn_client_udp_replies(
                 remove_client_flow(&flows, flow_id, &socket);
                 break;
             }
-            match compio::time::timeout(remaining, socket.recv(Vec::with_capacity(65535))).await {
-                Ok(BufResult(Ok(n), buf)) => {
+            match compio::time::timeout(remaining, socket.recv(buf)).await {
+                Ok(BufResult(Ok(n), mut returned)) => {
                     {
-                        let mut flows = flows.lock().expect("client flow lock poisoned");
+                        let mut flows = flows.borrow_mut();
                         if let Some(flow) = flows.get_mut(&flow_id) {
                             flow.last_seen = Instant::now();
                         }
@@ -468,15 +471,19 @@ fn spawn_client_udp_replies(
                         len = n,
                         "returning datagram to relay server"
                     );
-                    let data = encode_datagram(rule_id, flow_id, &buf[..n]);
+                    let data = encode_datagram(rule_id, flow_id, &returned[..n]);
                     if data.len() > max_datagram_size(&connection) {
                         warn!(rule_id, flow_id, "dropping oversized UDP reply");
+                        returned.clear();
+                        buf = returned;
                         continue;
                     }
                     if let Err(error) = connection.send_datagram(Bytes::from(data)) {
                         debug!(%error, "failed to send UDP reply over QUIC");
                         break;
                     }
+                    returned.clear();
+                    buf = returned;
                 }
                 Ok(BufResult(Err(error), _)) => {
                     debug!(rule_id, flow_id, %error, "UDP target socket read failed");
@@ -494,21 +501,21 @@ fn spawn_client_udp_replies(
 }
 
 fn remove_client_flow(
-    flows: &Arc<Mutex<HashMap<u32, ClientFlow>>>,
+    flows: &Rc<RefCell<HashMap<u32, ClientFlow>>>,
     flow_id: u32,
-    socket: &Arc<UdpSocket>,
+    socket: &Rc<UdpSocket>,
 ) {
-    let mut flows = flows.lock().expect("client flow lock poisoned");
+    let mut flows = flows.borrow_mut();
     if flows
         .get(&flow_id)
-        .is_some_and(|flow| Arc::ptr_eq(&flow.socket, socket))
+        .is_some_and(|flow| Rc::ptr_eq(&flow.socket, socket))
     {
         flows.remove(&flow_id);
     }
 }
 
-fn prune_client_flows(flows: &Arc<Mutex<HashMap<u32, ClientFlow>>>) {
-    let mut flows = flows.lock().expect("client flow lock poisoned");
+fn prune_client_flows(flows: &Rc<RefCell<HashMap<u32, ClientFlow>>>) {
+    let mut flows = flows.borrow_mut();
     flows.retain(|_, flow| flow.last_seen.elapsed() < FLOW_IDLE_TIMEOUT);
 }
 
@@ -690,8 +697,8 @@ async fn handle_server_connection(
     let _ = send.finish();
 
     let mut tasks = Vec::new();
-    let udp_state = Arc::new(Mutex::new(ServerUdpState::default()));
-    let mut udp_sockets: HashMap<u32, Arc<UdpSocket>> = HashMap::new();
+    let udp_state = Rc::new(RefCell::new(ServerUdpState::default()));
+    let mut udp_sockets: HashMap<u32, Rc<UdpSocket>> = HashMap::new();
 
     // Track this connection's adverts (the publish rules it asked us
     // to bind) so logs can show what each client advertised and what
@@ -710,7 +717,7 @@ async fn handle_server_connection(
                 tasks.push(bound_rule.spawn(
                     connection.clone(),
                     rule_id,
-                    Arc::clone(&udp_state),
+                    Rc::clone(&udp_state),
                     &mut udp_sockets,
                 ));
                 adverts.push(advert.clone());
@@ -725,8 +732,8 @@ async fn handle_server_connection(
     if !udp_sockets.is_empty() {
         tasks.push(spawn(run_server_datagrams(
             connection.clone(),
-            Arc::clone(&udp_state),
-            Arc::new(udp_sockets),
+            Rc::clone(&udp_state),
+            Rc::new(udp_sockets),
         )));
     }
 
@@ -738,9 +745,9 @@ async fn handle_server_connection(
 /// One listener bound for a publish rule
 enum BoundRule {
     /// A TCP listener
-    Tcp(Arc<TcpListener>),
+    Tcp(Rc<TcpListener>),
     /// A UDP socket
-    Udp(Arc<UdpSocket>),
+    Udp(Rc<UdpSocket>),
 }
 
 impl BoundRule {
@@ -765,15 +772,15 @@ impl BoundRule {
         self,
         connection: Connection,
         rule_id: u32,
-        udp_state: Arc<Mutex<ServerUdpState>>,
-        udp_sockets: &mut HashMap<u32, Arc<UdpSocket>>,
+        udp_state: Rc<RefCell<ServerUdpState>>,
+        udp_sockets: &mut HashMap<u32, Rc<UdpSocket>>,
     ) -> JoinHandle<()> {
         match self {
             BoundRule::Tcp(listener) => {
                 spawn(run_server_tcp_accepts(connection, rule_id, listener))
             }
             BoundRule::Udp(socket) => {
-                udp_sockets.insert(rule_id, Arc::clone(&socket));
+                udp_sockets.insert(rule_id, Rc::clone(&socket));
                 spawn(run_server_udp_socket(
                     connection, udp_state, rule_id, socket,
                 ))
@@ -787,7 +794,7 @@ impl BoundRule {
                 let listener = std::net::TcpListener::bind(rule.listen)?;
                 listener.set_nonblocking(true)?;
                 TcpListener::from_std(listener)
-                    .map(Arc::new)
+                    .map(Rc::new)
                     .map(BoundRule::Tcp)
             }
             Protocol::Udp => {
@@ -795,9 +802,7 @@ impl BoundRule {
                 // one syscall per rule at connection setup.
                 let socket = std::net::UdpSocket::bind(rule.listen)?;
                 socket.set_nonblocking(true)?;
-                UdpSocket::from_std(socket)
-                    .map(Arc::new)
-                    .map(BoundRule::Udp)
+                UdpSocket::from_std(socket).map(Rc::new).map(BoundRule::Udp)
             }
         }
     }
@@ -816,7 +821,7 @@ fn bind_error(error: &std::io::Error, listen_port: u16) -> String {
     }
 }
 
-async fn run_server_tcp_accepts(connection: Connection, rule_id: u32, listener: Arc<TcpListener>) {
+async fn run_server_tcp_accepts(connection: Connection, rule_id: u32, listener: Rc<TcpListener>) {
     loop {
         let (tcp, _) = match listener.accept().await {
             Ok(accepted) => accepted,
@@ -856,38 +861,39 @@ async fn run_server_tcp_accepts(connection: Connection, rule_id: u32, listener: 
 /// send datagrams to the client.
 async fn run_server_udp_socket(
     connection: Connection,
-    state: Arc<Mutex<ServerUdpState>>,
+    state: Rc<RefCell<ServerUdpState>>,
     rule_id: u32,
-    socket: Arc<UdpSocket>,
+    socket: Rc<UdpSocket>,
 ) {
+    let mut buf = Vec::with_capacity(65535);
     loop {
-        match compio::time::timeout(
-            Duration::from_secs(5),
-            socket.recv_from(Vec::with_capacity(65535)),
-        )
-        .await
-        {
+        match compio::time::timeout(Duration::from_secs(5), socket.recv_from(buf)).await {
             Err(_) => {
-                state.lock().expect("server flow lock poisoned").prune();
+                state.borrow_mut().prune();
+                buf = Vec::with_capacity(65535);
             }
             Ok(BufResult(Err(error), _)) => {
                 warn!(rule_id, %error, "UDP receive failed");
                 break;
             }
-            Ok(BufResult(Ok((n, source)), buf)) => {
+            Ok(BufResult(Ok((n, source)), mut returned)) => {
                 let flow_id = {
-                    let mut state = state.lock().expect("server flow lock poisoned");
+                    let mut state = state.borrow_mut();
                     state.flow_for(rule_id, source)
                 };
                 trace!(rule_id, flow_id, %source, len = n, "forwarding datagram to client");
-                let data = encode_datagram(rule_id, flow_id, &buf[..n]);
+                let data = encode_datagram(rule_id, flow_id, &returned[..n]);
                 if data.len() > max_datagram_size(&connection) {
                     warn!(rule_id, %source, "dropping oversized UDP datagram");
+                    returned.clear();
+                    buf = returned;
                     continue;
                 }
                 if let Err(error) = connection.send_datagram(Bytes::from(data)) {
                     debug!(rule_id, %error, "failed to send forwarded UDP datagram");
                 }
+                returned.clear();
+                buf = returned;
             }
         }
     }
@@ -897,8 +903,8 @@ async fn run_server_udp_socket(
 /// source address its flow was allocated for.
 async fn run_server_datagrams(
     connection: Connection,
-    state: Arc<Mutex<ServerUdpState>>,
-    sockets: Arc<HashMap<u32, Arc<UdpSocket>>>,
+    state: Rc<RefCell<ServerUdpState>>,
+    sockets: Rc<HashMap<u32, Rc<UdpSocket>>>,
 ) {
     loop {
         let data = match connection.recv_datagram().await {
@@ -913,7 +919,7 @@ async fn run_server_datagrams(
             continue;
         };
         let resolved = {
-            let mut state = state.lock().expect("server flow lock poisoned");
+            let mut state = state.borrow_mut();
             state.source_for(flow_id)
         };
         let Some((rule_id, source)) = resolved else {
@@ -925,9 +931,8 @@ async fn run_server_datagrams(
             continue;
         };
         trace!(rule_id, flow_id, %source, len = payload.len(), "delivering datagram to source");
-        let BufResult(res, _) = socket
-            .send_to(Bytes::copy_from_slice(payload), source)
-            .await;
+        let payload = data.slice_ref(payload);
+        let BufResult(res, _) = socket.send_to(payload, source).await;
         if let Err(error) = res {
             debug!(rule_id, %source, %error, "failed to deliver UDP reply");
         }
@@ -1000,7 +1005,7 @@ mod tests {
     }
 
     async fn spawn_udp_echo() -> u16 {
-        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let socket = Rc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let port = socket.local_addr().unwrap().port();
         spawn(async move {
             loop {

@@ -1,0 +1,83 @@
+//! `wormhole key`: certificate and key management.
+
+use std::path::PathBuf;
+
+use clap::Subcommand;
+use stable_eyre::eyre::Result;
+use wormhole_core::crypto;
+
+use crate::pem::{load_cert_key, write_pem_file};
+
+#[derive(Debug, Subcommand)]
+pub enum KeyCommand {
+    /// Generate a certificate and private key
+    ///
+    /// By default the certificate is self-signed. With `--ca-cert` and
+    /// `--ca-key` it is signed by that external CA instead, so clients
+    /// trusting the CA accept it. `$hostname` may be repeated; it
+    /// becomes a subject alternative name, and clients must dial one
+    /// of these names to validate the certificate.
+    Generate {
+        /// Certificate output file (PEM)
+        #[arg(long = "cert-out", default_value = "wormhole.crt", value_name = "PATH")]
+        cert_out: PathBuf,
+        /// Private key output file (PEM, mode 0600)
+        #[arg(long = "key-out", default_value = "wormhole.key", value_name = "PATH")]
+        key_out: PathBuf,
+        /// Hostname or IP literal to put in the certificate (may be repeated)
+        #[arg(long = "hostname", default_value = "localhost", value_name = "HOST")]
+        hostnames: Vec<String>,
+        /// CA certificate file (PEM) to sign the new certificate with
+        ///
+        /// Must be given together with `--ca-key`.
+        #[arg(long = "ca-cert", value_name = "PATH", requires = "ca_key")]
+        ca_cert: Option<PathBuf>,
+        /// CA private key file (PEM) to sign the new certificate with
+        ///
+        /// Must be given together with `--ca-cert`.
+        #[arg(long = "ca-key", value_name = "PATH", requires = "ca_cert")]
+        ca_key: Option<PathBuf>,
+    },
+    /// Generate a new certificate authority
+    ///
+    /// Sign certificates with `key generate --ca-cert/--ca-key`, and
+    /// give this certificate file to clients as `--tls-ca`.
+    GenerateCa {
+        /// CA certificate output file (PEM)
+        #[arg(long = "cert-out", default_value = "ca.crt", value_name = "PATH")]
+        cert_out: PathBuf,
+        /// CA private key output file (PEM, mode 0600)
+        #[arg(long = "key-out", default_value = "ca.key", value_name = "PATH")]
+        key_out: PathBuf,
+    },
+}
+
+pub fn run(command: KeyCommand) -> Result<()> {
+    match command {
+        KeyCommand::Generate {
+            cert_out,
+            key_out,
+            hostnames,
+            ca_cert,
+            ca_key,
+        } => {
+            let pair = match (&ca_cert, &ca_key) {
+                (Some(ca_cert), Some(ca_key)) => {
+                    let ca = load_cert_key(ca_cert, ca_key)?;
+                    crypto::issue_certificate(&ca, &hostnames)?
+                }
+                _ => crypto::generate_self_signed_for(&hostnames)?,
+            };
+            write_pem_file(&cert_out, pair.cert_pem(), false)?;
+            write_pem_file(&key_out, pair.key_pem(), true)?;
+            tracing::info!(cert = %cert_out.display(), key = %key_out.display(), "certificate written");
+        }
+        KeyCommand::GenerateCa { cert_out, key_out } => {
+            let pair = crypto::generate_ca()?;
+            write_pem_file(&cert_out, pair.cert_pem(), false)?;
+            write_pem_file(&key_out, pair.key_pem(), true)?;
+            tracing::info!(cert = %cert_out.display(), key = %key_out.display(), "CA certificate written");
+        }
+    }
+    Ok(())
+}

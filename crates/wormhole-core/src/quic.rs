@@ -1,15 +1,13 @@
-//! QUIC transport and TLS setup.
+//! QUIC transport endpoints.
 
-use std::fmt;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{ClientConfig, Endpoint, ServerConfig, TransportConfig};
-use rustls::crypto::CryptoProvider;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
-use rustls::{DigitallySignedStruct, Error as RustlsError, SignatureScheme};
+use rustls::pki_types::CertificateDer;
 
+use crate::crypto::{CertKeyPair, SkipServerCertVerifier, crypto_provider};
 use crate::error::{Error, Result};
 
 /// ALPN protocol identifier for wormhole connections.
@@ -24,32 +22,6 @@ const MAX_BIDI_STREAMS: u32 = 1024;
 /// are dropped by the forwarding code.
 const DATAGRAM_RECEIVE_BUFFER_SIZE: usize = 1 << 20;
 
-/// A self-signed certificate and its private key.
-///
-/// Temporary bootstrap identity for local development; real deployments will
-/// need persisted certificates or a proper trust model.
-pub struct SelfSignedCert {
-    pub cert: CertificateDer<'static>,
-    pub key: PrivateKeyDer<'static>,
-}
-
-pub fn generate_self_signed() -> Result<SelfSignedCert> {
-    let rcgen::CertifiedKey { cert, signing_key } =
-        rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])?;
-
-    let key = PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into();
-
-    Ok(SelfSignedCert {
-        cert: cert.der().clone(),
-        key,
-    })
-}
-
-#[allow(deprecated)] // quinn's default rustls-ring feature uses ring; PQ algorithms aren't needed yet
-fn crypto_provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
-}
-
 fn transport_config() -> Arc<TransportConfig> {
     let mut config = TransportConfig::default();
     config.max_concurrent_bidi_streams(MAX_BIDI_STREAMS.into());
@@ -57,7 +29,7 @@ fn transport_config() -> Arc<TransportConfig> {
     Arc::new(config)
 }
 
-pub fn server_endpoint(addr: SocketAddr, cert: &SelfSignedCert) -> Result<Endpoint> {
+pub fn server_endpoint(addr: SocketAddr, cert: &CertKeyPair) -> Result<Endpoint> {
     let mut tls_config = rustls::ServerConfig::builder_with_provider(crypto_provider())
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()
@@ -73,16 +45,23 @@ pub fn server_endpoint(addr: SocketAddr, cert: &SelfSignedCert) -> Result<Endpoi
 
 /// Build a client endpoint.
 ///
-/// With `trust`, the client validates the relay server against that one
-/// certificate. Without it, the client accepts any server certificate:
-/// encryption without authentication, for local development only.
-pub fn client_endpoint(addr: SocketAddr, trust: Option<&SelfSignedCert>) -> Result<Endpoint> {
+/// With `trust`, the client validates the relay server against those
+/// trust roots: CA certificates, or a self-signed server certificate
+/// used directly as its own root. Without it, the client accepts any
+/// server certificate: encryption without authentication, for local
+/// development only.
+pub fn client_endpoint(
+    addr: SocketAddr,
+    trust: Option<&[CertificateDer<'static>]>,
+) -> Result<Endpoint> {
     let builder = rustls::ClientConfig::builder_with_provider(crypto_provider())
         .with_safe_default_protocol_versions()?;
     let mut tls_config = match trust {
-        Some(cert) => {
+        Some(certs) => {
             let mut roots = rustls::RootCertStore::empty();
-            roots.add(cert.cert.clone())?;
+            for cert in certs {
+                roots.add(cert.clone())?;
+            }
             builder.with_root_certificates(roots).with_no_client_auth()
         }
         None => builder
@@ -100,57 +79,6 @@ pub fn client_endpoint(addr: SocketAddr, trust: Option<&SelfSignedCert>) -> Resu
     endpoint.set_default_client_config(client_config);
 
     Ok(endpoint)
-}
-
-/// Server certificate verifier that accepts any certificate. Used only
-/// when the caller opts in to skipping verification; it provides
-/// encryption but no peer authentication.
-#[derive(Debug)]
-struct SkipServerCertVerifier;
-
-impl rustls::client::danger::ServerCertVerifier for SkipServerCertVerifier {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: rustls::pki_types::UnixTime,
-    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, RustlsError> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, RustlsError> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, RustlsError> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![
-            SignatureScheme::ECDSA_NISTP256_SHA256,
-            SignatureScheme::ECDSA_NISTP384_SHA384,
-            SignatureScheme::ED25519,
-            SignatureScheme::RSA_PSS_SHA256,
-            SignatureScheme::RSA_PSS_SHA384,
-            SignatureScheme::RSA_PSS_SHA512,
-            SignatureScheme::RSA_PKCS1_SHA256,
-            SignatureScheme::RSA_PKCS1_SHA384,
-            SignatureScheme::RSA_PKCS1_SHA512,
-        ]
-    }
 }
 
 /// Host part of a relay address, for use as the TLS server name.
@@ -189,12 +117,6 @@ pub async fn resolve_relay_addr(relay_addr: &str) -> Result<(SocketAddr, String)
             )
         })?;
     Ok((addr, relay_server_name(relay_addr)))
-}
-
-impl fmt::Debug for SelfSignedCert {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SelfSignedCert").finish_non_exhaustive()
-    }
 }
 
 #[cfg(test)]

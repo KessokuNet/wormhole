@@ -34,6 +34,9 @@ pub enum Error {
 
     #[error("invalid tunnel protocol data: {0}")]
     Protocol(String),
+
+    #[error("invalid token: {0}")]
+    Jwt(#[from] jsonwebtoken::errors::Error),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

@@ -9,7 +9,7 @@
 //! closes. A UDP flow with no traffic for [`FLOW_IDLE_TIMEOUT`] expires
 //! on both sides.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -20,11 +20,13 @@ use bytes::Bytes;
 use quinn::{Connection, Endpoint, RecvStream, SendStream};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tracing::{debug, info, warn};
+use tracing::{debug, info, trace, warn};
 
+use crate::crypto::{TokenConfig, verify_token};
 use crate::error::{Error, Result};
 use crate::protocol::{
-    decode_datagram, encode_bind_result, encode_datagram, parse_bind_result, read_line,
+    decode_datagram, encode_auth_line, encode_bind_result, encode_datagram, parse_auth_line,
+    parse_bind_result, read_line,
 };
 use crate::publish::{Protocol, Publish};
 use crate::quic;
@@ -44,7 +46,9 @@ pub struct QuicUserspaceBackend;
 impl QuicUserspaceBackend {
     /// Run the relay server: accept client connections until the
     /// endpoint closes. Each connection owns the listeners it publishes.
-    pub async fn run_server(endpoint: Endpoint) -> Result<()> {
+    /// With `auth`, a client must present a valid token before any rule
+    /// is bound, and only rules the token authorizes are accepted.
+    pub async fn run_server(endpoint: Endpoint, auth: Option<TokenConfig>) -> Result<()> {
         while let Some(incoming) = endpoint.accept().await {
             let connection = match incoming.await {
                 Ok(connection) => connection,
@@ -53,8 +57,9 @@ impl QuicUserspaceBackend {
                     continue;
                 }
             };
+            let auth = auth.clone();
             tokio::spawn(async move {
-                if let Err(error) = handle_server_connection(connection).await {
+                if let Err(error) = handle_server_connection(connection, auth).await {
                     debug!(%error, "relay connection ended");
                 }
             });
@@ -67,13 +72,14 @@ impl QuicUserspaceBackend {
     pub async fn run_client(
         endpoint: Endpoint,
         relay_addr: String,
+        token: Option<String>,
         rules: Vec<Publish>,
     ) -> Result<()> {
         let (addr, server_name) = quic::resolve_relay_addr(&relay_addr).await?;
         let connection = endpoint.connect(addr, &server_name)?.await?;
         info!(relay = %addr, "connected to relay server");
 
-        let accepted = exchange_publish_rules(&connection, &rules).await?;
+        let accepted = exchange_publish_rules(&connection, &rules, token.as_deref()).await?;
         if !rules.is_empty() && accepted == 0 {
             connection.close(quinn::VarInt::from_u32(1), b"all publish rules rejected");
             return Err(Error::Protocol(
@@ -96,11 +102,20 @@ impl QuicUserspaceBackend {
     }
 }
 
-/// Send publish rules on the control stream and read one bind result per
-/// rule. Returns the number of rules the server accepted.
-async fn exchange_publish_rules(connection: &Connection, rules: &[Publish]) -> Result<usize> {
+/// Send the auth line and publish rules on the control stream and read
+/// one bind result per rule. Returns the number of rules the server
+/// accepted.
+async fn exchange_publish_rules(
+    connection: &Connection,
+    rules: &[Publish],
+    token: Option<&str>,
+) -> Result<usize> {
     let (mut send, mut recv) = connection.open_bi().await?;
 
+    let auth_line = format!("{}\n", encode_auth_line(token));
+    send.write_all(auth_line.as_bytes())
+        .await
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::BrokenPipe, error))?;
     for rule in rules {
         let line = format!("{rule}\n");
         send.write_all(line.as_bytes())
@@ -117,6 +132,12 @@ async fn exchange_publish_rules(connection: &Connection, rules: &[Publish]) -> R
         if line.is_empty() {
             warn!(%index, "relay server closed the control stream early");
             break;
+        }
+        if let Some(message) = line.strip_prefix("err auth") {
+            return Err(Error::Protocol(format!(
+                "relay server rejected the token: {}",
+                message.trim()
+            )));
         }
         match parse_bind_result(&line) {
             Some((_, Ok(()))) => accepted += 1,
@@ -196,9 +217,18 @@ async fn run_client_datagrams(connection: Connection, rules: Arc<Vec<Publish>>) 
             Err(_) => break,
         };
         let Some((rule_id, flow_id, payload)) = decode_datagram(&data) else {
-            debug!("dropping datagram shorter than the header");
+            trace!(
+                len = data.len(),
+                "dropping datagram shorter than the header"
+            );
             continue;
         };
+        trace!(
+            rule_id,
+            flow_id,
+            len = payload.len(),
+            "forwarding datagram to local service"
+        );
         let Some(rule) = rules.get(rule_id as usize) else {
             warn!(rule_id, "datagram for unknown rule");
             continue;
@@ -236,6 +266,7 @@ async fn run_client_datagrams(connection: Connection, rules: Arc<Vec<Publish>>) 
                         last_seen: Instant::now(),
                     },
                 );
+                trace!(rule_id, flow_id, target = %rule.target_host, "new UDP flow to local service");
                 spawn_client_udp_replies(
                     connection.clone(),
                     Arc::clone(&flows),
@@ -286,6 +317,12 @@ fn spawn_client_udp_replies(
                             flow.last_seen = Instant::now();
                         }
                     }
+                    trace!(
+                        rule_id,
+                        flow_id,
+                        len = n,
+                        "returning datagram to relay server"
+                    );
                     let data = encode_datagram(rule_id, flow_id, &buf[..n]);
                     if data.len() > max_datagram_size(&connection) {
                         warn!(rule_id, flow_id, "dropping oversized UDP reply");
@@ -397,20 +434,58 @@ impl ServerUdpState {
 /// Handle one client connection on the relay server: read the control
 /// stream, bind the publish rules, then forward until the client goes
 /// away. Dropping this future's tasks frees every bound listener.
-async fn handle_server_connection(connection: Connection) -> Result<()> {
+async fn handle_server_connection(connection: Connection, auth: Option<TokenConfig>) -> Result<()> {
     let remote = connection.remote_address();
     let (mut send, mut recv) = connection.accept_bi().await?;
     info!(remote = %remote, "client connected");
 
-    // The control stream: one publish rule per line until the client
-    // half-closes its send side.
+    // The control stream opens with the auth line. When token auth is
+    // configured, only a valid token gets past this point, and it also
+    // bounds which publish rules this connection may request.
+    let auth_line = read_line(&mut recv).await?;
+    let presented = parse_auth_line(&auth_line);
+    let mut allowed: Option<HashSet<String>> = None;
+    if let Some(config) = &auth {
+        let verified = match presented {
+            Some(Some(jwt)) => verify_token(jwt, config).ok(),
+            _ => None,
+        };
+        match verified {
+            Some(claims) => {
+                info!(subject = %claims.sub, remote = %remote, "client authenticated");
+                allowed = Some(claims.publish.into_iter().collect());
+            }
+            None => {
+                warn!(remote = %remote, "client presented no valid token");
+                let _ = send.write_all(b"err auth unauthorized\n").await;
+                let _ = send.flush().await;
+                let _ = send.finish();
+                connection.close(quinn::VarInt::from_u32(2), b"unauthorized");
+                return Ok(());
+            }
+        }
+    }
+
+    // One publish rule per line until the client half-closes its send
+    // side.
     let mut rules: Vec<std::result::Result<Publish, String>> = Vec::new();
     loop {
         let line = read_line(&mut recv).await?;
         if line.is_empty() {
             break;
         }
-        rules.push(line.parse::<Publish>().map_err(|error| error.to_string()));
+        let parsed = line.parse::<Publish>().map_err(|error| error.to_string());
+        let parsed = match parsed {
+            Ok(rule)
+                if allowed
+                    .as_ref()
+                    .is_some_and(|set| !set.contains(&rule.to_string())) =>
+            {
+                Err("not authorized by token".to_owned())
+            }
+            other => other,
+        };
+        rules.push(parsed);
     }
     drop(recv);
 
@@ -576,6 +651,7 @@ async fn run_server_udp_socket(
                     let mut state = state.lock().expect("server flow lock poisoned");
                     state.flow_for(rule_id, source)
                 };
+                trace!(rule_id, flow_id, %source, len = n, "forwarding datagram to client");
                 let data = encode_datagram(rule_id, flow_id, &buf[..n]);
                 if data.len() > max_datagram_size(&connection) {
                     warn!(rule_id, %source, "dropping oversized UDP datagram");
@@ -602,7 +678,10 @@ async fn run_server_datagrams(
             Err(_) => break,
         };
         let Some((_, flow_id, payload)) = decode_datagram(&data) else {
-            debug!("dropping datagram shorter than the header");
+            trace!(
+                len = data.len(),
+                "dropping datagram shorter than the header"
+            );
             continue;
         };
         let resolved = {
@@ -617,6 +696,7 @@ async fn run_server_datagrams(
             warn!(rule_id, flow_id, "datagram flow has no bound socket");
             continue;
         };
+        trace!(rule_id, flow_id, %source, len = payload.len(), "delivering datagram to source");
         if let Err(error) = socket.send_to(payload, source).await {
             debug!(rule_id, %source, %error, "failed to deliver UDP reply");
         }
@@ -741,7 +821,7 @@ mod tests {
 
     #[tokio::test]
     async fn forwards_tcp_and_udp() {
-        let identity = quic::generate_self_signed().unwrap();
+        let identity = crate::crypto::generate_self_signed().unwrap();
 
         let tcp_listen = free_tcp_port().await;
         let udp_listen = free_udp_port().await;
@@ -751,13 +831,14 @@ mod tests {
         let server_endpoint =
             quic::server_endpoint("127.0.0.1:0".parse().unwrap(), &identity).unwrap();
         let transport_addr = server_endpoint.local_addr().unwrap();
-        let server_task = tokio::spawn(QuicUserspaceBackend::run_server(server_endpoint));
+        let server_task = tokio::spawn(QuicUserspaceBackend::run_server(server_endpoint, None));
 
         let client_endpoint = quic::client_endpoint("127.0.0.1:0".parse().unwrap(), None).unwrap();
         let relay_addr = transport_addr.to_string();
         let client_task = tokio::spawn(QuicUserspaceBackend::run_client(
             client_endpoint,
             relay_addr,
+            None,
             vec![
                 publish(tcp_listen, tcp_target, Protocol::Tcp),
                 publish(udp_listen, udp_target, Protocol::Udp),
@@ -799,6 +880,88 @@ mod tests {
             }
         }
         assert_eq!(&echoed, b"ping-udp");
+
+        client_task.abort();
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn token_auth_binds_only_authorized_rules() {
+        let identity = crate::crypto::generate_self_signed().unwrap();
+
+        let tcp_listen = free_tcp_port().await;
+        let udp_listen = free_udp_port().await;
+        let tcp_target = spawn_tcp_echo().await;
+        let rules = vec![
+            publish(tcp_listen, tcp_target, Protocol::Tcp),
+            publish(udp_listen, tcp_target, Protocol::Udp),
+        ];
+
+        // The token authorizes only the TCP rule.
+        let (private_pem, public_pem) = crate::crypto::generate_signing_key().unwrap();
+        let expires_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600;
+        let claims = crate::crypto::new_token_claims(
+            "alice",
+            "wormhole",
+            "wormhole-relay",
+            vec![rules[0].to_string()],
+            expires_at,
+        );
+        let token = crate::crypto::mint_token(&private_pem, &claims).unwrap();
+        let auth = crate::crypto::TokenConfig {
+            public_key_pem: public_pem,
+            issuer: "wormhole".to_owned(),
+            audience: "wormhole-relay".to_owned(),
+        };
+
+        let server_endpoint =
+            quic::server_endpoint("127.0.0.1:0".parse().unwrap(), &identity).unwrap();
+        let transport_addr = server_endpoint.local_addr().unwrap();
+        let server_task = tokio::spawn(QuicUserspaceBackend::run_server(
+            server_endpoint,
+            Some(auth),
+        ));
+
+        let client_endpoint = quic::client_endpoint("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let client_task = tokio::spawn(QuicUserspaceBackend::run_client(
+            client_endpoint,
+            transport_addr.to_string(),
+            Some(token),
+            rules,
+        ));
+
+        // The authorized TCP rule forwards.
+        let tcp_addr: SocketAddr = format!("127.0.0.1:{tcp_listen}").parse().unwrap();
+        let mut echoed = Vec::new();
+        for _ in 0..50 {
+            if let Ok(mut stream) = TcpStream::connect(tcp_addr).await {
+                let _ = stream.write_all(b"ping-tcp").await;
+                let mut buf = vec![0u8; 8];
+                let read =
+                    tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut buf)).await;
+                if let Ok(Ok(_)) = read {
+                    echoed = buf;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(&echoed, b"ping-tcp");
+
+        // The unauthorized UDP rule was never bound: no reply comes back.
+        let udp_addr: SocketAddr = format!("127.0.0.1:{udp_listen}").parse().unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.send_to(b"ping-udp", udp_addr).await.unwrap();
+        let mut buf = vec![0u8; 64];
+        let reply = tokio::time::timeout(Duration::from_millis(500), client.recv(&mut buf)).await;
+        assert!(
+            !matches!(reply, Ok(Ok(_))),
+            "unauthorized UDP rule must not forward"
+        );
 
         client_task.abort();
         server_task.abort();

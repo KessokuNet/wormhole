@@ -5,8 +5,12 @@ edition = "2024"
 
 [dependencies]
 bytes.workspace = true
+jsonwebtoken.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 quinn.workspace = true
 rcgen.workspace = true
+rustls-pemfile.workspace = true
 rustls.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

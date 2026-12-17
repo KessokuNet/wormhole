@@ -48,6 +48,13 @@ the agent and code is required to be responsible for the code's correctness, sec
 - Tests should be simple and minimal. Prefer a small table-driven test
   for parsers over many bespoke test functions.
 
+## Commits
+
+- Commit messages follow Conventional Commits
+  (`type(scope): description`, scope optional).
+- Prefer a one-line message. Add a body only when the change needs
+  extra explanation that the subject line cannot carry.
+
 ## Validation
 
 ```sh

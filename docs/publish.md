@@ -82,7 +82,10 @@ wormhole client -p 8080:3000 -p 8443:8443 -p 2222:127.0.0.1:22
    transport port (`server --transport-bind`: UDP, defaulting to
    `127.0.0.1:4433`) to encapsulate packets over.
 2. The client sends its publish rules to the server over the tunnel's
-   control stream.
+   control stream, preceded by an auth line carrying its JWT (`auth
+   none` when it has no token). A server started with `--token-key`
+   requires a valid token and binds only the rules the token
+   authorizes; each other rule is reported back as an error.
 3. The server binds each rule's `listen` address and port.
 4. For every TCP connection accepted on a published port, the server
    opens one bidirectional QUIC stream to the client. The stream starts

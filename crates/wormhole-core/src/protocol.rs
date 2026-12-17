@@ -2,10 +2,13 @@
 //! datagrams.
 //!
 //! The first bidirectional stream a client opens is the control stream.
-//! The client writes one publish rule per line (the canonical
-//! bracket-grouped form from [`crate::publish`]) and half-closes its send
-//! side. The relay server replies with one result line per rule, in the
-//! same order, then half-closes its send side.
+//! The client writes one auth line first (`auth $token`, or `auth none`
+//! when it has no token), then one publish rule per line (the canonical
+//! bracket-grouped form from [`crate::publish`]), and half-closes its
+//! send side. The relay server replies with one result line per rule, in
+//! the same order, then half-closes its send side. When the token is
+//! rejected the server instead replies `err auth $message` and closes
+//! the connection.
 //!
 //! For a forwarded TCP connection the relay server opens a bidirectional
 //! stream and writes the rule index as one decimal line. The client dials
@@ -49,6 +52,29 @@ pub fn decode_datagram(data: &[u8]) -> Option<(u32, u32, &[u8])> {
     let rule_id = u32::from_le_bytes(header[0..4].try_into().ok()?);
     let flow_id = u32::from_le_bytes(header[4..8].try_into().ok()?);
     Some((rule_id, flow_id, &data[DATAGRAM_HEADER_LEN..]))
+}
+
+/// Format the auth line that opens the control stream: `auth $token`,
+/// or `auth none` when the client has no token.
+pub fn encode_auth_line(token: Option<&str>) -> String {
+    match token {
+        Some(token) => format!("auth {token}"),
+        None => "auth none".to_owned(),
+    }
+}
+
+/// Parse the auth line that opens the control stream. Returns
+/// `Some(None)` for `auth none`, `Some(Some(token))` for `auth $token`,
+/// and `None` for a line that is not an auth line at all.
+pub fn parse_auth_line(line: &str) -> Option<Option<&str>> {
+    let token = line.strip_prefix("auth ")?;
+    if token == "none" {
+        Some(None)
+    } else if token.is_empty() || token.contains(char::is_whitespace) {
+        None
+    } else {
+        Some(Some(token))
+    }
 }
 
 /// Format one bind result line for the control stream: `ok $index` or
@@ -153,5 +179,17 @@ mod tests {
         );
         assert!(parse_bind_result("bogus 0").is_none());
         assert!(parse_bind_result("ok nope").is_none());
+    }
+
+    #[test]
+    fn auth_line_round_trip() {
+        assert_eq!(parse_auth_line(&encode_auth_line(None)), Some(None));
+        assert_eq!(
+            parse_auth_line(&encode_auth_line(Some("abc.def.ghi"))),
+            Some(Some("abc.def.ghi"))
+        );
+        assert_eq!(parse_auth_line("8080:80"), None);
+        assert_eq!(parse_auth_line("auth "), None);
+        assert_eq!(parse_auth_line("auth two words"), None);
     }
 }

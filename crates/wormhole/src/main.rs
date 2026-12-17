@@ -70,7 +70,17 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// Default log filter used when `RUST_LOG` is unset or invalid.
+/// Set `RUST_LOG=trace` for per-datagram tracing.
+const DEFAULT_LOG_FILTER: &str = "info";
+
 fn init_tracing() {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_FILTER));
+    // Logs go to stderr so stdout stays usable for machine output,
+    // notably the token printed by `token mint`.
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .init();
 }

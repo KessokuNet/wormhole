@@ -9,6 +9,9 @@ use wormhole_core::publish::Publish;
 
 use crate::pem::write_pem_file;
 
+const DEFAULT_PRIVATE_OUT: &str = "token.key";
+const DEFAULT_PUBLIC_OUT: &str = "token.pub";
+
 #[derive(Debug, Subcommand)]
 pub enum TokenCommand {
     /// Generate a new Ed25519 signing key pair for minting tokens
@@ -17,10 +20,10 @@ pub enum TokenCommand {
     /// public key file to the relay server as `--token-key`.
     Keygen {
         /// Signing (private) key output file (PEM, mode 0600)
-        #[arg(long = "private-out", default_value = "token.key", value_name = "PATH")]
+        #[arg(long = "private-out", default_value = DEFAULT_PRIVATE_OUT, value_name = "PATH")]
         private_out: PathBuf,
         /// Verification (public) key output file (PEM)
-        #[arg(long = "public-out", default_value = "token.pub", value_name = "PATH")]
+        #[arg(long = "public-out", default_value = DEFAULT_PUBLIC_OUT, value_name = "PATH")]
         public_out: PathBuf,
     },
     /// Mint a token for a client
@@ -45,10 +48,10 @@ pub enum TokenCommand {
         #[arg(long = "ttl", default_value = "24h", value_name = "DURATION")]
         ttl: String,
         /// Issuer claim; must match the server's `--token-issuer`
-        #[arg(long = "issuer", default_value = "wormhole")]
+        #[arg(long = "issuer", default_value = crypto::DEFAULT_TOKEN_ISSUER)]
         issuer: String,
         /// Audience claim; must match the server's `--token-audience`
-        #[arg(long = "audience", default_value = "wormhole-relay")]
+        #[arg(long = "audience", default_value = crypto::DEFAULT_TOKEN_AUDIENCE)]
         audience: String,
     },
 }

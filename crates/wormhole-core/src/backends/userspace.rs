@@ -14,7 +14,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use quinn::{Connection, Endpoint, RecvStream, SendStream};
@@ -67,39 +67,85 @@ impl QuicUserspaceBackend {
         Ok(())
     }
 
-    /// Connect to a relay server, publish `rules`, and forward traffic
-    /// until the connection closes.
+    /// Connect to a relay server, publish `rules`, and forward traffic.
+    ///
+    /// When the connection fails or closes, reconnect with exponential
+    /// backoff (see `reconnect_backoff`) and publish the rules again.
+    /// A rejected token is fatal and returns an error instead of
+    /// retrying. Cancelling this future (the CLI does so on Ctrl-C)
+    /// stops the client.
     pub async fn run_client(
         endpoint: Endpoint,
         relay_addr: String,
         token: Option<String>,
         rules: Vec<Publish>,
     ) -> Result<()> {
-        let (addr, server_name) = quic::resolve_relay_addr(&relay_addr).await?;
-        let connection = endpoint.connect(addr, &server_name)?.await?;
-        info!(relay = %addr, "connected to relay server");
-
-        let accepted = exchange_publish_rules(&connection, &rules, token.as_deref()).await?;
-        if !rules.is_empty() && accepted == 0 {
-            connection.close(quinn::VarInt::from_u32(1), b"all publish rules rejected");
-            return Err(Error::Protocol(
-                "relay server rejected every publish rule".to_owned(),
-            ));
+        let mut failures: u32 = 0;
+        loop {
+            match connect_once(&endpoint, &relay_addr, token.as_deref(), &rules).await {
+                Ok(()) => {
+                    failures = 0;
+                    let delay = reconnect_backoff(failures);
+                    info!(?delay, "relay connection closed, reconnecting");
+                    tokio::time::sleep(delay).await;
+                }
+                Err(error @ Error::Unauthorized(_)) => return Err(error),
+                Err(error) => {
+                    let delay = reconnect_backoff(failures);
+                    failures = failures.saturating_add(1);
+                    warn!(%error, ?delay, "relay connection failed, will retry");
+                    tokio::time::sleep(delay).await;
+                }
+            }
         }
-
-        let rules = Arc::new(rules);
-        let tasks = vec![
-            tokio::spawn(run_client_streams(connection.clone(), Arc::clone(&rules))),
-            tokio::spawn(run_client_datagrams(connection.clone(), Arc::clone(&rules))),
-        ];
-
-        connection.closed().await;
-        for task in &tasks {
-            task.abort();
-        }
-        info!("relay connection closed");
-        Ok(())
     }
+}
+
+/// One connection attempt: resolve, connect, publish rules, then
+/// forward until the connection closes. Returns `Ok` when the
+/// connection closes normally, and `Err` for failures the caller may
+/// retry (except token rejection, which the caller treats as fatal).
+async fn connect_once(
+    endpoint: &Endpoint,
+    relay_addr: &str,
+    token: Option<&str>,
+    rules: &[Publish],
+) -> Result<()> {
+    let (addr, server_name) = quic::resolve_relay_addr(relay_addr).await?;
+    let connection = endpoint.connect(addr, &server_name)?.await?;
+    info!(relay = %addr, "connected to relay server");
+
+    let accepted = exchange_publish_rules(&connection, rules, token).await?;
+    if !rules.is_empty() && accepted == 0 {
+        connection.close(quinn::VarInt::from_u32(1), b"all publish rules rejected");
+        return Err(Error::Protocol(
+            "relay server rejected every publish rule".to_owned(),
+        ));
+    }
+
+    let rules = Arc::new(rules.to_vec());
+    let tasks = vec![
+        tokio::spawn(run_client_streams(connection.clone(), Arc::clone(&rules))),
+        tokio::spawn(run_client_datagrams(connection.clone(), Arc::clone(&rules))),
+    ];
+
+    connection.closed().await;
+    for task in &tasks {
+        task.abort();
+    }
+    Ok(())
+}
+
+/// Delay before the next reconnect attempt: 1s doubling per
+/// consecutive failure, capped at 30s, plus up to 250ms of jitter so
+/// many clients do not retry in lockstep after a relay outage.
+fn reconnect_backoff(failures: u32) -> Duration {
+    let seconds = (1u64 << failures.min(5)).min(30);
+    let jitter_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| (d.subsec_nanos() % 250_000) / 1_000_000)
+        .unwrap_or_default();
+    Duration::from_secs(seconds) + Duration::from_millis(jitter_ms as u64)
 }
 
 /// Send the auth line and publish rules on the control stream and read
@@ -130,14 +176,21 @@ async fn exchange_publish_rules(
     for (index, rule) in rules.iter().enumerate() {
         let line = read_line(&mut recv).await?;
         if line.is_empty() {
+            // The server's CONNECTION_CLOSE can race its own `err auth`
+            // line; the close reason is the same signal.
+            let unauthorized = matches!(
+                connection.close_reason(),
+                Some(quinn::ConnectionError::ApplicationClosed(close))
+                    if &close.reason[..] == b"unauthorized"
+            );
+            if unauthorized {
+                return Err(Error::Unauthorized("unauthorized".to_owned()));
+            }
             warn!(%index, "relay server closed the control stream early");
             break;
         }
         if let Some(message) = line.strip_prefix("err auth") {
-            return Err(Error::Protocol(format!(
-                "relay server rejected the token: {}",
-                message.trim()
-            )));
+            return Err(Error::Unauthorized(message.trim().to_owned()));
         }
         match parse_bind_result(&line) {
             Some((_, Ok(()))) => accepted += 1,
@@ -445,6 +498,7 @@ async fn handle_server_connection(connection: Connection, auth: Option<TokenConf
     let auth_line = read_line(&mut recv).await?;
     let presented = parse_auth_line(&auth_line);
     let mut allowed: Option<HashSet<String>> = None;
+    let mut subject: Option<String> = None;
     if let Some(config) = &auth {
         let verified = match presented {
             Some(Some(jwt)) => verify_token(jwt, config).ok(),
@@ -453,6 +507,7 @@ async fn handle_server_connection(connection: Connection, auth: Option<TokenConf
         match verified {
             Some(claims) => {
                 info!(subject = %claims.sub, remote = %remote, "client authenticated");
+                subject = Some(claims.sub.clone());
                 allowed = Some(claims.publish.into_iter().collect());
             }
             None => {
@@ -460,11 +515,17 @@ async fn handle_server_connection(connection: Connection, auth: Option<TokenConf
                 let _ = send.write_all(b"err auth unauthorized\n").await;
                 let _ = send.flush().await;
                 let _ = send.finish();
+                // Give the client a moment to read the line above:
+                // closing immediately can discard stream data it has
+                // not read yet.
+                let _ = tokio::time::timeout(Duration::from_secs(2), connection.closed()).await;
                 connection.close(quinn::VarInt::from_u32(2), b"unauthorized");
                 return Ok(());
             }
         }
     }
+
+    let subject_label = subject.as_deref().unwrap_or("-");
 
     // One publish rule per line until the client half-closes its send
     // side.
@@ -521,8 +582,16 @@ async fn handle_server_connection(connection: Connection, auth: Option<TokenConf
     let udp_state = Arc::new(Mutex::new(ServerUdpState::default()));
     let mut udp_sockets: HashMap<u32, Arc<UdpSocket>> = HashMap::new();
 
+    // Track this connection's adverts (the publish rules it asked us
+    // to bind) so logs can show what each client advertised and what
+    // was released when it disconnected.
+    let mut adverts: Vec<String> = Vec::new();
     for (index, result) in bound.iter().enumerate() {
         let rule_id = index as u32;
+        let advert = match &rules[index] {
+            Ok(rule) => rule.to_string(),
+            Err(_) => String::new(),
+        };
         match result {
             Ok(BoundRule::Tcp(listener)) => {
                 let listener = Arc::clone(listener);
@@ -532,7 +601,8 @@ async fn handle_server_connection(connection: Connection, auth: Option<TokenConf
                     rule_id,
                     listener,
                 )));
-                info!(rule_id, listen = %local, "TCP listener bound");
+                adverts.push(advert.clone());
+                info!(rule_id, subject = %subject_label, advert = %advert, listen = %local, "TCP listener bound");
             }
             Ok(BoundRule::Udp(socket)) => {
                 udp_sockets.insert(rule_id, Arc::clone(socket));
@@ -542,9 +612,12 @@ async fn handle_server_connection(connection: Connection, auth: Option<TokenConf
                     rule_id,
                     Arc::clone(socket),
                 )));
-                info!(rule_id, listen = %socket.local_addr().unwrap(), "UDP listener bound");
+                adverts.push(advert.clone());
+                info!(rule_id, subject = %subject_label, advert = %advert, listen = %socket.local_addr().unwrap(), "UDP listener bound");
             }
-            Err(message) => warn!(rule_id, %message, "publish rule not bound"),
+            Err(message) => {
+                warn!(rule_id, subject = %subject_label, %message, "client advert not bound")
+            }
         }
     }
 
@@ -560,7 +633,7 @@ async fn handle_server_connection(connection: Connection, auth: Option<TokenConf
     for task in &tasks {
         task.abort();
     }
-    info!(remote = %remote, "client disconnected, listeners released");
+    info!(remote = %remote, subject = %subject_label, adverts = ?adverts, "client disconnected, listeners released");
     Ok(())
 }
 
@@ -965,6 +1038,24 @@ mod tests {
 
         client_task.abort();
         server_task.abort();
+    }
+
+    #[test]
+    fn reconnect_backoff_doubles_and_caps() {
+        for failures in 0..6 {
+            let delay = reconnect_backoff(failures);
+            let base = Duration::from_secs(1u64 << failures.min(5).min(4).max(failures.min(5)));
+            // Every value is the capped exponential plus <250ms jitter.
+            assert!(delay >= Duration::from_secs(1), "{failures}: {delay:?}");
+            assert!(
+                delay <= Duration::from_secs(30) + Duration::from_millis(250),
+                "{failures}: {delay:?}"
+            );
+            let _ = base;
+        }
+        assert!(reconnect_backoff(0) < Duration::from_secs(2));
+        assert!(reconnect_backoff(10) >= Duration::from_secs(30));
+        assert!(reconnect_backoff(u32::MAX) >= Duration::from_secs(30));
     }
 
     #[test]

@@ -18,6 +18,7 @@ use rustls::pki_types::{
     ServerName,
 };
 use rustls::{DigitallySignedStruct, Error as RustlsError, SignatureScheme};
+use tracing::info;
 
 use crate::error::{Error, Result};
 
@@ -62,12 +63,15 @@ impl fmt::Debug for CertKeyPair {
 /// Generate a self-signed certificate for `localhost`, for local
 /// development without files on disk.
 pub fn generate_self_signed() -> Result<CertKeyPair> {
-    generate_self_signed_for(&["localhost".to_owned()])
+    info!("generating self-signed certificate for `{DEFAULT_HOSTNAME}`");
+    generate_self_signed_for(&[DEFAULT_HOSTNAME.to_owned()])
 }
 
 /// Generate a self-signed certificate with the given hostnames (or IP
 /// literals) as subject alternative names.
+#[tracing::instrument(level = "info", skip(hostnames), fields(hostnames = ?hostnames))]
 pub fn generate_self_signed_for(hostnames: &[String]) -> Result<CertKeyPair> {
+    info!(?hostnames, "generating self-signed certificate");
     let rcgen::CertifiedKey { cert, signing_key } =
         rcgen::generate_simple_self_signed(hostnames.to_vec())?;
     Ok(CertKeyPair::from_rcgen(cert, signing_key))
@@ -75,7 +79,9 @@ pub fn generate_self_signed_for(hostnames: &[String]) -> Result<CertKeyPair> {
 
 /// Generate a self-signed certificate authority for signing other
 /// certificates with `issue_certificate`, or for clients to trust.
+#[tracing::instrument(level = "info")]
 pub fn generate_ca() -> Result<CertKeyPair> {
+    info!("generating certificate authority");
     let mut params = rcgen::CertificateParams::new(Vec::<String>::new())?;
     params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     params.key_usages = vec![
@@ -95,7 +101,9 @@ pub fn generate_ca() -> Result<CertKeyPair> {
 /// Generate a certificate for `hostnames`, signed by the given CA
 /// certificate and key. The CA may come from `generate_ca` or from
 /// `load_pem` on files produced by an external CA.
+#[tracing::instrument(level = "info", skip(ca, hostnames), fields(hostnames = ?hostnames))]
 pub fn issue_certificate(ca: &CertKeyPair, hostnames: &[String]) -> Result<CertKeyPair> {
+    info!(?hostnames, "issuing certificate signed by CA");
     let ca_key = rcgen::KeyPair::from_pem(&ca.key_pem)?;
     let issuer = rcgen::Issuer::from_ca_cert_pem(&ca.cert_pem, ca_key)?;
 
@@ -108,7 +116,9 @@ pub fn issue_certificate(ca: &CertKeyPair, hostnames: &[String]) -> Result<CertK
 
 /// Load the first certificate from PEM text, as written by the `key`
 /// subcommand or by external tooling such as OpenSSL.
+#[tracing::instrument(level = "info", skip(cert_pem), fields(len = cert_pem.len()))]
 pub fn load_cert_pem(cert_pem: &str) -> Result<CertificateDer<'static>> {
+    info!(len = cert_pem.len(), "loading certificate from PEM");
     for item in rustls_pemfile::read_all(&mut cert_pem.as_bytes())? {
         if let rustls_pemfile::Item::X509Certificate(der) = item {
             return Ok(CertificateDer::from(der));
@@ -120,7 +130,17 @@ pub fn load_cert_pem(cert_pem: &str) -> Result<CertificateDer<'static>> {
 }
 
 /// Load a certificate and private key from PEM text.
+#[tracing::instrument(
+    level = "info",
+    skip(cert_pem, key_pem),
+    fields(cert_len = cert_pem.len(), key_len = key_pem.len())
+)]
 pub fn load_pem(cert_pem: &str, key_pem: &str) -> Result<CertKeyPair> {
+    info!(
+        cert_len = cert_pem.len(),
+        key_len = key_pem.len(),
+        "loading certificate and key from PEM"
+    );
     let cert = load_cert_pem(cert_pem)?;
     let mut key = None;
     for item in rustls_pemfile::read_all(&mut key_pem.as_bytes())? {
@@ -167,6 +187,17 @@ pub struct TokenClaims {
     pub publish: Vec<String>,
 }
 
+/// Default token issuer, shared by minting (`token mint`) and the
+/// relay server (`server --token-issuer`).
+pub const DEFAULT_TOKEN_ISSUER: &str = "wormhole";
+
+/// Default token audience, shared by minting (`token mint`) and the
+/// relay server (`server --token-audience`).
+pub const DEFAULT_TOKEN_AUDIENCE: &str = "wormhole-relay";
+
+/// Default hostname for self-signed certificates without explicit names.
+pub const DEFAULT_HOSTNAME: &str = "localhost";
+
 /// Verification side of token authentication, held by the relay server.
 /// The public key alone verifies tokens; signing stays with whoever
 /// mints them.
@@ -181,12 +212,19 @@ pub struct TokenConfig {
 /// Generate an Ed25519 signing key pair for minting tokens, as
 /// `(private_pem, public_pem)`. Keep the private key with the minter;
 /// give the relay server only the public key.
+#[tracing::instrument(level = "info")]
 pub fn generate_signing_key() -> Result<(String, String)> {
+    info!("generating Ed25519 signing key pair");
     let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519)?;
     Ok((key_pair.serialize_pem(), key_pair.public_key_pem()))
 }
 
 /// Build claims for a new token expiring at `expires_at` (Unix seconds).
+#[tracing::instrument(
+    level = "info",
+    skip(subject, issuer, audience, publish),
+    fields(subject = %subject, issuer = %issuer, audience = %audience, expires_at)
+)]
 pub fn new_token_claims(
     subject: &str,
     issuer: &str,
@@ -194,6 +232,7 @@ pub fn new_token_claims(
     publish: Vec<String>,
     expires_at: u64,
 ) -> TokenClaims {
+    info!(%subject, %issuer, %audience, expires_at, publish = ?publish, "building token claims");
     TokenClaims {
         sub: subject.to_owned(),
         iss: issuer.to_owned(),
@@ -206,14 +245,32 @@ pub fn new_token_claims(
 }
 
 /// Sign claims into a JWT (EdDSA) with an Ed25519 private key in PEM.
+#[tracing::instrument(
+    level = "info",
+    skip(signing_key_pem, claims),
+    fields(
+        sub = %claims.sub,
+        iss = %claims.iss,
+        aud = %claims.aud,
+        exp = claims.exp,
+        publish_rules = claims.publish.len()
+    )
+)]
 pub fn mint_token(signing_key_pem: &str, claims: &TokenClaims) -> Result<String> {
+    info!(sub = %claims.sub, "signing token");
     let key = EncodingKey::from_ed_pem(signing_key_pem.as_bytes())?;
     Ok(encode(&Header::new(Algorithm::EdDSA), claims, &key)?)
 }
 
 /// Verify a JWT against the configured public key, issuer, and
 /// audience, including expiry.
+#[tracing::instrument(
+    level = "info",
+    skip(token, config),
+    fields(issuer = %config.issuer, audience = %config.audience)
+)]
 pub fn verify_token(token: &str, config: &TokenConfig) -> Result<TokenClaims> {
+    info!(issuer = %config.issuer, audience = %config.audience, "verifying token");
     let key = DecodingKey::from_ed_pem(config.public_key_pem.as_bytes())?;
     let mut validation = Validation::new(Algorithm::EdDSA);
     validation.set_issuer(&[&config.issuer]);

@@ -2,12 +2,13 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{ClientConfig, Endpoint, ServerConfig, TransportConfig};
 use rustls::pki_types::CertificateDer;
 
-use crate::crypto::{CertKeyPair, SkipServerCertVerifier, crypto_provider};
+use crate::crypto::{crypto_provider, CertKeyPair, SkipServerCertVerifier};
 use crate::error::{Error, Result};
 
 /// ALPN protocol identifier for wormhole connections.
@@ -22,10 +23,17 @@ const MAX_BIDI_STREAMS: u32 = 1024;
 /// are dropped by the forwarding code.
 const DATAGRAM_RECEIVE_BUFFER_SIZE: usize = 1 << 20;
 
+/// Keepalive ping interval. Well below Quinn's default 30s
+/// `max_idle_timeout`, so an idle tunnel connection stays alive
+/// indefinitely while a silently dead peer is still detected when
+/// the idle timeout expires.
+const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
+
 fn transport_config() -> Arc<TransportConfig> {
     let mut config = TransportConfig::default();
     config.max_concurrent_bidi_streams(MAX_BIDI_STREAMS.into());
     config.datagram_receive_buffer_size(Some(DATAGRAM_RECEIVE_BUFFER_SIZE));
+    config.keep_alive_interval(Some(KEEP_ALIVE_INTERVAL));
     Arc::new(config)
 }
 

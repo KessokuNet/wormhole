@@ -53,10 +53,10 @@ pub struct ServerArgs {
     #[arg(long = "token-key", value_name = "PATH")]
     token_key: Option<PathBuf>,
     /// Required token issuer (`iss` claim)
-    #[arg(long = "token-issuer", default_value = "wormhole")]
+    #[arg(long = "token-issuer", default_value = crypto::DEFAULT_TOKEN_ISSUER)]
     token_issuer: String,
     /// Required token audience (`aud` claim)
-    #[arg(long = "token-audience", default_value = "wormhole-relay")]
+    #[arg(long = "token-audience", default_value = crypto::DEFAULT_TOKEN_AUDIENCE)]
     token_audience: String,
 }
 
@@ -75,7 +75,13 @@ pub async fn run(args: ServerArgs) -> Result<()> {
     tracing::info!(backend = %forwarding.kind(), "forwarding backend selected");
     let identity = match (&tls_cert, &tls_key) {
         (Some(cert), Some(key)) => load_cert_key(cert, key)?,
-        _ => crypto::generate_self_signed()?,
+        _ => {
+            tracing::warn!(
+                "no --tls-cert given: serving an ephemeral self-signed certificate; \
+                 clients need --insecure-skip-verify to connect"
+            );
+            crypto::generate_self_signed()?
+        }
     };
     let endpoint = quic::server_endpoint(transport_bind, &identity)?;
     tracing::info!(local_addr = %endpoint.local_addr()?, "QUIC transport endpoint ready");

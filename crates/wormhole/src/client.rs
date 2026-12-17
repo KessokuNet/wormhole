@@ -4,11 +4,14 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::Args;
-use stable_eyre::eyre::Result;
+use stable_eyre::eyre::{Result, eyre};
 use wormhole_core::backends::QuicUserspaceBackend;
 use wormhole_core::crypto;
 use wormhole_core::publish::Publish;
 use wormhole_core::quic;
+
+const RELAY_ADDR_ENV: &str = "WORMHOLE_RELAY_ADDR";
+const TOKEN_ENV: &str = "WORMHOLE_TOKEN";
 
 #[derive(Debug, Args)]
 pub struct ClientArgs {
@@ -17,7 +20,7 @@ pub struct ClientArgs {
     /// Can also be set with the `WORMHOLE_RELAY_ADDR` environment variable.
     #[arg(
         long = "relay-addr",
-        env = "WORMHOLE_RELAY_ADDR",
+        env = RELAY_ADDR_ENV,
         required = true,
         value_name = "ADDR"
     )]
@@ -43,7 +46,7 @@ pub struct ClientArgs {
     /// Can also be set with the `WORMHOLE_TOKEN` environment
     /// variable, which keeps it out of the process list. Required
     /// when the server runs with `--token-key`.
-    #[arg(long = "token", env = "WORMHOLE_TOKEN", value_name = "JWT")]
+    #[arg(long = "token", env = TOKEN_ENV, value_name = "JWT")]
     token: Option<String>,
     /// Local QUIC transport bind address (UDP)
     ///
@@ -100,12 +103,14 @@ pub async fn run(args: ClientArgs) -> Result<()> {
         }
         quic::client_endpoint(transport_bind, Some(&roots))?
     } else {
-        tracing::warn!(
-            "no --tls-ca given, trusting a locally generated certificate; \
-             a relay server in another process cannot match it"
-        );
-        let identity = crypto::generate_self_signed()?;
-        quic::client_endpoint(transport_bind, Some(std::slice::from_ref(&identity.cert)))?
+        // A locally generated certificate can never match a relay
+        // server running as another process, so fail here with the
+        // actionable message instead of a TLS handshake error.
+        return Err(eyre!(
+            "no relay server trust root given: pass --tls-ca <PATH> to validate \
+             the server certificate, or --insecure-skip-verify to connect \
+             without verifying it"
+        ));
     };
     tracing::info!(local_addr = %endpoint.local_addr()?, "QUIC transport endpoint ready");
 

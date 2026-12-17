@@ -60,4 +60,6 @@ quick local tests only. Without `--tls-cert/--tls-key` the server
 generates a fresh self-signed certificate per process. Without
 `--token-key` any client may publish any port.
 
-See `docs/publish.md` for the `-p/--publish` syntax and semantics.
+See `docs/publish.md` for the `-p/--publish` syntax and semantics,
+and `docs/USAGE.md` for a hands-on walkthrough (smoke test,
+authenticated run, UDP check, and failure cases).

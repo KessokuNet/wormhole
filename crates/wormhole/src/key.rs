@@ -8,6 +8,11 @@ use wormhole_core::crypto;
 
 use crate::pem::{load_cert_key, write_pem_file};
 
+const DEFAULT_CERT_OUT: &str = "wormhole.crt";
+const DEFAULT_KEY_OUT: &str = "wormhole.key";
+const DEFAULT_CA_CERT_OUT: &str = "ca.crt";
+const DEFAULT_CA_KEY_OUT: &str = "ca.key";
+
 #[derive(Debug, Subcommand)]
 pub enum KeyCommand {
     /// Generate a certificate and private key
@@ -19,13 +24,13 @@ pub enum KeyCommand {
     /// of these names to validate the certificate.
     Generate {
         /// Certificate output file (PEM)
-        #[arg(long = "cert-out", default_value = "wormhole.crt", value_name = "PATH")]
+        #[arg(long = "cert-out", default_value = DEFAULT_CERT_OUT, value_name = "PATH")]
         cert_out: PathBuf,
         /// Private key output file (PEM, mode 0600)
-        #[arg(long = "key-out", default_value = "wormhole.key", value_name = "PATH")]
+        #[arg(long = "key-out", default_value = DEFAULT_KEY_OUT, value_name = "PATH")]
         key_out: PathBuf,
         /// Hostname or IP literal to put in the certificate (may be repeated)
-        #[arg(long = "hostname", default_value = "localhost", value_name = "HOST")]
+        #[arg(long = "hostname", default_value = crypto::DEFAULT_HOSTNAME, value_name = "HOST")]
         hostnames: Vec<String>,
         /// CA certificate file (PEM) to sign the new certificate with
         ///
@@ -44,10 +49,10 @@ pub enum KeyCommand {
     /// give this certificate file to clients as `--tls-ca`.
     GenerateCa {
         /// CA certificate output file (PEM)
-        #[arg(long = "cert-out", default_value = "ca.crt", value_name = "PATH")]
+        #[arg(long = "cert-out", default_value = DEFAULT_CA_CERT_OUT, value_name = "PATH")]
         cert_out: PathBuf,
         /// CA private key output file (PEM, mode 0600)
-        #[arg(long = "key-out", default_value = "ca.key", value_name = "PATH")]
+        #[arg(long = "key-out", default_value = DEFAULT_CA_KEY_OUT, value_name = "PATH")]
         key_out: PathBuf,
     },
 }

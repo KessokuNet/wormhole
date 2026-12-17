@@ -37,6 +37,9 @@ pub enum Error {
 
     #[error("invalid token: {0}")]
     Jwt(#[from] jsonwebtoken::errors::Error),
+
+    #[error("relay server rejected the token: {0}")]
+    Unauthorized(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

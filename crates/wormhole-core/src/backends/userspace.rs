@@ -10,16 +10,16 @@
 //! on both sides.
 
 use std::collections::HashMap;
+use std::io::IoSlice;
 use std::net::IpAddr;
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use quinn::{Connection, Endpoint, RecvStream, SendStream};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tracing::{debug, info, trace, warn};
 
@@ -34,10 +34,14 @@ use crate::publish::{DEFAULT_LISTEN_IP, Protocol, Publish, PublishError};
 use crate::quic;
 
 /// Buffer size for forwarded TCP copies, in each direction.
-/// `tokio::io::copy_bidirectional` defaults to 8 KiB; larger buffers
-/// cut the number of read/write round trips through the QUIC stream
-/// on bulk transfers.
+/// Larger buffers cut the number of read/write round trips through
+/// the QUIC stream on bulk transfers.
 const COPY_BUF: usize = 256 * 1024;
+
+/// Maximum number of QUIC stream chunks batched into one vectored TCP
+/// write. Quinn yields receive-buffer-sized chunks, so batching keeps
+/// syscall counts low without copying them into a staging buffer.
+const QUIC_READ_CHUNKS: usize = 256;
 
 /// Idle time after which a UDP flow expires on both sides.
 const FLOW_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -47,111 +51,114 @@ const FLOW_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// relying on discovery having completed.
 const FALLBACK_MAX_DATAGRAM: usize = 1200;
 
-/// `AsyncRead`/`AsyncWrite` wrapper that traces each chunk read at
-/// `trace` level, for use with `tokio::io::copy_bidirectional`.
+/// Forward a TCP connection over a bidirectional QUIC stream.
 ///
-/// Only reads are traced: each chunk is logged once where it is read
-/// from its source, instead of again where it is written onwards.
-/// Chunks are application read segments, not wire packets; QUIC
-/// packetization stays inside quinn.
-struct TracedStream<T> {
-    inner: T,
+/// Each direction transfers chunks without staging copies through a
+/// shared buffer: TCP reads become `Bytes` handed to the QUIC send
+/// buffer unchanged, and QUIC receive chunks are written to TCP with
+/// vectored writes. Each side's write half is shut down when the
+/// opposite side reaches EOF.
+async fn forward_tcp(
     rule_id: u32,
-    direction: &'static str,
-}
+    tcp: TcpStream,
+    mut send: SendStream,
+    mut recv: RecvStream,
+) -> std::io::Result<()> {
+    let (mut tcp_read, mut tcp_write) = tcp.into_split();
 
-impl<T> TracedStream<T> {
-    fn new(inner: T, rule_id: u32, direction: &'static str) -> Self {
-        Self {
-            inner,
-            rule_id,
-            direction,
-        }
-    }
-}
-
-impl<T: AsyncRead + Unpin> AsyncRead for TracedStream<T> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        let filled_before = buf.filled().len();
-        match Pin::new(&mut self.inner).poll_read(cx, buf) {
-            Poll::Ready(Ok(())) => {
-                let len = buf.filled().len() - filled_before;
-                if len > 0 {
-                    trace!(
-                        rule_id = self.rule_id,
-                        direction = self.direction,
-                        len,
-                        "forwarding TCP chunk"
-                    );
-                }
-                Poll::Ready(Ok(()))
+    let to_quic = async {
+        let mut buf = BytesMut::with_capacity(COPY_BUF);
+        loop {
+            if buf.capacity() == 0 {
+                buf = BytesMut::with_capacity(COPY_BUF);
             }
-            other => other,
+            let n = tcp_read.read_buf(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            trace!(
+                rule_id,
+                direction = "from_target",
+                len = n,
+                "forwarding TCP chunk"
+            );
+            send.write_chunk(buf.split().freeze())
+                .await
+                .map_err(std::io::Error::other)?;
+        }
+        let _ = send.finish();
+        Ok::<(), std::io::Error>(())
+    };
+
+    let from_quic = async {
+        let mut chunks = vec![Bytes::new(); QUIC_READ_CHUNKS];
+        loop {
+            let n = match recv.read_chunks(&mut chunks).await {
+                Ok(Some(n)) => n,
+                Ok(None) => break,
+                Err(error) => return Err(std::io::Error::other(error)),
+            };
+            let len: usize = chunks[..n].iter().map(Bytes::len).sum();
+            trace!(
+                rule_id,
+                direction = "to_target",
+                len,
+                "forwarding TCP chunk"
+            );
+            write_all_vectored(&mut tcp_write, &mut chunks[..n]).await?;
+            for chunk in &mut chunks[..n] {
+                chunk.clear();
+            }
+        }
+        let _ = tcp_write.shutdown().await;
+        Ok::<(), std::io::Error>(())
+    };
+
+    tokio::try_join!(to_quic, from_quic).map(|_| ())
+}
+
+/// Write every chunk, keeping one vectored write per batch until all
+/// chunks are consumed.
+async fn write_all_vectored(
+    writer: &mut OwnedWriteHalf,
+    chunks: &mut [Bytes],
+) -> std::io::Result<()> {
+    let mut chunk_index = 0;
+    let mut offset = 0;
+    while chunk_index < chunks.len() {
+        if chunks[chunk_index].is_empty() {
+            chunk_index += 1;
+            continue;
+        }
+        let slices: Vec<IoSlice<'_>> = chunks[chunk_index..]
+            .iter()
+            .enumerate()
+            .map(|(index, chunk)| {
+                let start = if index == 0 { offset } else { 0 };
+                IoSlice::new(&chunk[start..])
+            })
+            .collect();
+        let written = writer.write_vectored(&slices).await?;
+        if written == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "failed to write forwarded bytes",
+            ));
+        }
+        let mut remaining = written;
+        while remaining > 0 {
+            let available = chunks[chunk_index].len() - offset;
+            if remaining < available {
+                offset += remaining;
+                remaining = 0;
+            } else {
+                remaining -= available;
+                chunk_index += 1;
+                offset = 0;
+            }
         }
     }
-}
-
-impl<T: AsyncWrite + Unpin> AsyncWrite for TracedStream<T> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        <T as AsyncWrite>::poll_write(Pin::new(&mut self.inner), cx, buf)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        <T as AsyncWrite>::poll_flush(Pin::new(&mut self.inner), cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        <T as AsyncWrite>::poll_shutdown(Pin::new(&mut self.inner), cx)
-    }
-}
-
-/// A bidirectional QUIC stream as one `AsyncRead + AsyncWrite` value,
-/// for use with `tokio::io::copy_bidirectional`.
-struct BiStream {
-    send: SendStream,
-    recv: RecvStream,
-}
-
-impl BiStream {
-    fn new(send: SendStream, recv: RecvStream) -> Self {
-        Self { send, recv }
-    }
-}
-
-impl AsyncRead for BiStream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.recv).poll_read(cx, buf)
-    }
-}
-
-impl AsyncWrite for BiStream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        <SendStream as AsyncWrite>::poll_write(Pin::new(&mut self.send), cx, buf)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.send).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.send).poll_shutdown(cx)
-    }
+    Ok(())
 }
 
 /// Forwarding over the QUIC transport in userspace.
@@ -370,16 +377,7 @@ async fn run_client_streams(connection: Connection, rules: Arc<Vec<Publish>>) {
             // Forwarded data is already packetized for QUIC; Nagle on
             // the local socket only adds delay.
             let _ = target.set_nodelay(true);
-            let mut stream = TracedStream::new(BiStream::new(send, recv), rule_id, "to_target");
-            let mut target = TracedStream::new(target, rule_id, "from_target");
-            if let Err(error) = tokio::io::copy_bidirectional_with_sizes(
-                &mut stream,
-                &mut target,
-                COPY_BUF,
-                COPY_BUF,
-            )
-            .await
-            {
+            if let Err(error) = forward_tcp(rule_id, target, send, recv).await {
                 debug!(rule_id, %error, "forwarded TCP stream ended");
             }
         });
@@ -880,28 +878,22 @@ async fn run_server_tcp_accepts(connection: Connection, rule_id: u32, listener: 
         let connection = connection.clone();
         // Spawn a task to handle the TCP connection and forward it over QUIC.
         tokio::spawn(async move {
-            let (send, recv) = match connection.open_bi().await {
+            let (mut send, recv) = match connection.open_bi().await {
                 Ok(streams) => streams,
                 Err(error) => {
                     debug!(rule_id, %error, "failed to open forwarded stream");
                     return;
                 }
             };
-            let mut stream = BiStream::new(send, recv);
-            if stream
+            if send
                 .write_all(format!("{rule_id}\n").as_bytes())
                 .await
                 .is_err()
             {
                 return;
             }
-            let _ = stream.flush().await;
-            let mut stream = TracedStream::new(stream, rule_id, "to_target");
-            let mut tcp = TracedStream::new(tcp, rule_id, "from_target");
-            if let Err(error) =
-                tokio::io::copy_bidirectional_with_sizes(&mut stream, &mut tcp, COPY_BUF, COPY_BUF)
-                    .await
-            {
+            let _ = send.flush().await;
+            if let Err(error) = forward_tcp(rule_id, tcp, send, recv).await {
                 debug!(rule_id, %error, "forwarded TCP connection ended");
             }
         });

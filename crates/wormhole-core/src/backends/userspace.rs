@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::{Bytes, BytesMut};
 use quinn::{Connection, Endpoint, RecvStream, SendStream};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tracing::{debug, info, trace, warn};
@@ -27,8 +27,8 @@ use super::ForwardingBackendTrait;
 use crate::crypto::{TokenConfig, verify_token};
 use crate::error::{Error, Result};
 use crate::protocol::{
-    decode_datagram, encode_auth_line, encode_bind_result, encode_datagram, parse_auth_line,
-    parse_bind_result, read_line,
+    MAX_LINE_LEN, decode_datagram, encode_auth_line, encode_bind_result, encode_datagram,
+    parse_auth_line, parse_bind_result, read_line,
 };
 use crate::publish::{DEFAULT_LISTEN_IP, Protocol, Publish, PublishError};
 use crate::quic;
@@ -41,7 +41,7 @@ const COPY_BUF: usize = 256 * 1024;
 /// Maximum number of QUIC stream chunks batched into one vectored TCP
 /// write. Quinn yields receive-buffer-sized chunks, so batching keeps
 /// syscall counts low without copying them into a staging buffer.
-const QUIC_READ_CHUNKS: usize = 256;
+const QUIC_READ_CHUNKS: usize = 64;
 
 /// Idle time after which a UDP flow expires on both sides.
 const FLOW_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -58,11 +58,13 @@ const FALLBACK_MAX_DATAGRAM: usize = 1200;
 /// buffer unchanged, and QUIC receive chunks are written to TCP with
 /// vectored writes. Each side's write half is shut down when the
 /// opposite side reaches EOF.
+#[tracing::instrument(skip_all)]
 async fn forward_tcp(
     rule_id: u32,
     tcp: TcpStream,
     mut send: SendStream,
     mut recv: RecvStream,
+    first_chunk: Bytes,
 ) -> std::io::Result<()> {
     let (mut tcp_read, mut tcp_write) = tcp.into_split();
 
@@ -72,7 +74,15 @@ async fn forward_tcp(
             if buf.capacity() == 0 {
                 buf = BytesMut::with_capacity(COPY_BUF);
             }
-            let n = tcp_read.read_buf(&mut buf).await?;
+            // Fast path: drain already-ready data without registering
+            // readiness again. Only park when the socket would block.
+            let n = match tcp_read.try_read_buf(&mut buf) {
+                Ok(n) => n,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    tcp_read.read_buf(&mut buf).await?
+                }
+                Err(error) => return Err(error),
+            };
             if n == 0 {
                 break;
             }
@@ -91,6 +101,10 @@ async fn forward_tcp(
     };
 
     let from_quic = async {
+        // Payload that arrived coalesced after the stream header line.
+        if !first_chunk.is_empty() {
+            tcp_write.write_all(&first_chunk).await?;
+        }
         let mut chunks = vec![Bytes::new(); QUIC_READ_CHUNKS];
         loop {
             let n = match recv.read_chunks(&mut chunks).await {
@@ -118,11 +132,16 @@ async fn forward_tcp(
 }
 
 /// Write every chunk, keeping one vectored write per batch until all
-/// chunks are consumed.
+/// chunks are consumed. Slice headers live on the stack: batches are
+/// capped at [`QUIC_READ_CHUNKS`] chunks, and the common single-chunk
+/// case (small requests) skips vectored writes entirely.
 async fn write_all_vectored(
     writer: &mut OwnedWriteHalf,
     chunks: &mut [Bytes],
 ) -> std::io::Result<()> {
+    if chunks.len() == 1 {
+        return writer.write_all(&chunks[0]).await;
+    }
     let mut chunk_index = 0;
     let mut offset = 0;
     while chunk_index < chunks.len() {
@@ -130,15 +149,13 @@ async fn write_all_vectored(
             chunk_index += 1;
             continue;
         }
-        let slices: Vec<IoSlice<'_>> = chunks[chunk_index..]
-            .iter()
-            .enumerate()
-            .map(|(index, chunk)| {
-                let start = if index == 0 { offset } else { 0 };
-                IoSlice::new(&chunk[start..])
-            })
-            .collect();
-        let written = writer.write_vectored(&slices).await?;
+        let mut slices = [IoSlice::new(&[]); QUIC_READ_CHUNKS];
+        let count = chunks[chunk_index..].len().min(QUIC_READ_CHUNKS);
+        for (index, chunk) in chunks[chunk_index..chunk_index + count].iter().enumerate() {
+            let start = if index == 0 { offset } else { 0 };
+            slices[index] = IoSlice::new(&chunk[start..]);
+        }
+        let written = writer.write_vectored(&slices[..count]).await?;
         if written == 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WriteZero,
@@ -286,22 +303,20 @@ async fn exchange_publish_rules(
     rules: &[Publish],
     token: Option<&str>,
 ) -> Result<usize> {
-    let (mut send, mut recv) = connection.open_bi().await?;
+    let (mut send, recv) = connection.open_bi().await?;
 
-    let auth_line = format!("{}\n", encode_auth_line(token));
-    send.write_all(auth_line.as_bytes())
+    let mut out = Vec::new();
+    out.extend_from_slice(format!("{}\n", encode_auth_line(token)).as_bytes());
+    for rule in rules {
+        out.extend_from_slice(format!("{rule}\n").as_bytes());
+    }
+    send.write_chunk(Bytes::from(out))
         .await
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::BrokenPipe, error))?;
-    for rule in rules {
-        let line = format!("{rule}\n");
-        send.write_all(line.as_bytes())
-            .await
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::BrokenPipe, error))?;
-    }
-    send.flush().await?;
     send.finish()
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::BrokenPipe, error))?;
 
+    let mut recv = BufReader::with_capacity(8192, recv);
     let mut accepted = 0;
     for (index, rule) in rules.iter().enumerate() {
         let line = read_line(&mut recv).await?;
@@ -335,6 +350,46 @@ async fn exchange_publish_rules(
     Ok(accepted)
 }
 
+/// Read the stream header line with one chunk read. Payload bytes
+/// that arrive coalesced after the newline are returned as the
+/// second value so no forwarded data is lost or delayed
+async fn read_stream_header(recv: &mut RecvStream) -> std::io::Result<(String, Bytes)> {
+    let mut line = Vec::new();
+    loop {
+        let Some(chunk) = recv
+            .read_chunk(usize::MAX, true)
+            .await
+            .map_err(std::io::Error::other)?
+        else {
+            break;
+        };
+        let bytes = chunk.bytes;
+        if let Some(pos) = bytes.iter().position(|byte| *byte == b'\n') {
+            line.extend_from_slice(&bytes[..pos]);
+            trim_trailing_cr(&mut line);
+            return Ok((
+                String::from_utf8_lossy(&line).into_owned(),
+                bytes.slice(pos + 1..),
+            ));
+        }
+        line.extend_from_slice(&bytes);
+        if line.len() > MAX_LINE_LEN {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "line exceeds maximum length",
+            ));
+        }
+    }
+    trim_trailing_cr(&mut line);
+    Ok((String::from_utf8_lossy(&line).into_owned(), Bytes::new()))
+}
+
+fn trim_trailing_cr(line: &mut Vec<u8>) {
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+}
+
 /// Accept forwarded TCP streams from the relay server, dial each rule's
 /// target, and copy bytes in both directions.
 async fn run_client_streams(connection: Connection, rules: Arc<Vec<Publish>>) {
@@ -345,8 +400,8 @@ async fn run_client_streams(connection: Connection, rules: Arc<Vec<Publish>>) {
         };
         let rules = Arc::clone(&rules);
         tokio::spawn(async move {
-            let header = match read_line(&mut recv).await {
-                Ok(line) => line,
+            let (header, first_chunk) = match read_stream_header(&mut recv).await {
+                Ok(header) => header,
                 Err(error) => {
                     debug!(%error, "failed to read stream header");
                     return;
@@ -377,7 +432,7 @@ async fn run_client_streams(connection: Connection, rules: Arc<Vec<Publish>>) {
             // Forwarded data is already packetized for QUIC; Nagle on
             // the local socket only adds delay.
             let _ = target.set_nodelay(true);
-            if let Err(error) = forward_tcp(rule_id, target, send, recv).await {
+            if let Err(error) = forward_tcp(rule_id, target, send, recv, first_chunk).await {
                 debug!(rule_id, %error, "forwarded TCP stream ended");
             }
         });
@@ -395,6 +450,9 @@ struct ClientFlow {
 /// the socket for its flow, and create flows on first sight.
 async fn run_client_datagrams(connection: Connection, rules: Arc<Vec<Publish>>) {
     let flows: Arc<Mutex<HashMap<u32, ClientFlow>>> = Arc::new(Mutex::new(HashMap::new()));
+    // Resolved target per rule, filled on first flow for that rule.
+    // Resolving per flow put DNS on the first-datagram path every time.
+    let mut resolved: HashMap<u32, SocketAddr> = HashMap::new();
 
     loop {
         let data = match connection.read_datagram().await {
@@ -423,7 +481,6 @@ async fn run_client_datagrams(connection: Connection, rules: Arc<Vec<Publish>>) 
             continue;
         }
 
-        prune_client_flows(&flows);
         let socket = {
             let mut flows = flows.lock().expect("client flow lock poisoned");
             if let Some(flow) = flows.get_mut(&flow_id) {
@@ -436,7 +493,21 @@ async fn run_client_datagrams(connection: Connection, rules: Arc<Vec<Publish>>) 
         let socket = match socket {
             Some(socket) => socket,
             None => {
-                let connected = match connect_udp_target(rule).await {
+                prune_client_flows(&flows);
+                let target_addr = match resolved.get(&rule_id) {
+                    Some(addr) => *addr,
+                    None => match resolve_udp_target(rule).await {
+                        Ok(addr) => {
+                            resolved.insert(rule_id, addr);
+                            addr
+                        }
+                        Err(error) => {
+                            warn!(rule = %rule, %error, "failed to resolve UDP target");
+                            continue;
+                        }
+                    },
+                };
+                let connected = match connect_udp_target(target_addr).await {
                     Ok(socket) => socket,
                     Err(error) => {
                         warn!(rule = %rule, %error, "failed to dial UDP target");
@@ -463,7 +534,15 @@ async fn run_client_datagrams(connection: Connection, rules: Arc<Vec<Publish>>) 
             }
         };
 
-        if let Err(error) = socket.send(payload).await {
+        // Fast path: most sends complete without parking the task.
+        let sent = match socket.try_send(payload) {
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                socket.send(payload).await.map(|_| ())
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = sent {
             warn!(rule_id, flow_id, %error, "failed to forward UDP datagram to local service");
         }
     }
@@ -480,22 +559,16 @@ fn spawn_client_udp_replies(
 ) {
     tokio::spawn(async move {
         let mut buf = vec![0u8; 65535];
+        // One reusable timer instead of a fresh timeout future per recv.
+        let idle = tokio::time::sleep(FLOW_IDLE_TIMEOUT);
+        tokio::pin!(idle);
+        let mut max_len = FALLBACK_MAX_DATAGRAM;
         loop {
-            let remaining = {
-                let flows = flows.lock().expect("client flow lock poisoned");
-                match flows.get(&flow_id) {
-                    Some(flow) if Arc::ptr_eq(&flow.socket, &socket) => FLOW_IDLE_TIMEOUT
-                        .checked_sub(flow.last_seen.elapsed())
-                        .unwrap_or_default(),
-                    _ => break,
-                }
-            };
-            if remaining.is_zero() {
-                remove_client_flow(&flows, flow_id, &socket);
-                break;
-            }
-            match tokio::time::timeout(remaining, socket.recv(&mut buf)).await {
-                Ok(Ok(n)) => {
+            tokio::select! {
+                biased;
+                res = socket.recv(&mut buf) => {
+                    match res {
+                        Ok(n) => {
                     {
                         let mut flows = flows.lock().expect("client flow lock poisoned");
                         if let Some(flow) = flows.get_mut(&flow_id) {
@@ -509,23 +582,43 @@ fn spawn_client_udp_replies(
                         "returning datagram to relay server"
                     );
                     let data = encode_datagram(rule_id, flow_id, &buf[..n]);
-                    if data.len() > max_datagram_size(&connection) {
-                        warn!(rule_id, flow_id, "dropping oversized UDP reply");
-                        continue;
+                    if data.len() > max_len {
+                        max_len = connection
+                            .max_datagram_size()
+                            .unwrap_or(FALLBACK_MAX_DATAGRAM);
+                        if data.len() > max_len {
+                            warn!(rule_id, flow_id, "dropping oversized UDP reply");
+                            continue;
+                        }
                     }
                     if let Err(error) = connection.send_datagram(Bytes::from(data)) {
                         debug!(%error, "failed to send UDP reply over QUIC");
                         break;
                     }
+                        }
+                        Err(error) => {
+                            debug!(rule_id, flow_id, %error, "UDP target socket read failed");
+                            break;
+                        }
+                    }
                 }
-                Ok(Err(error)) => {
-                    debug!(rule_id, flow_id, %error, "UDP target socket read failed");
-                    break;
-                }
-                Err(_) => {
-                    // Idle for the full timeout: expire the flow.
-                    remove_client_flow(&flows, flow_id, &socket);
-                    break;
+                _ = &mut idle => {
+                    // Inbound datagrams refresh `last_seen` from the other
+                    // task; expire only when that is idle too.
+                    let remaining = {
+                        let flows = flows.lock().expect("client flow lock poisoned");
+                        match flows.get(&flow_id) {
+                            Some(flow) if Arc::ptr_eq(&flow.socket, &socket) => FLOW_IDLE_TIMEOUT
+                                .checked_sub(flow.last_seen.elapsed())
+                                .unwrap_or_default(),
+                            _ => Duration::ZERO,
+                        }
+                    };
+                    if remaining.is_zero() {
+                        remove_client_flow(&flows, flow_id, &socket);
+                        break;
+                    }
+                    idle.as_mut().reset(tokio::time::Instant::now() + remaining);
                 }
             }
         }
@@ -551,8 +644,8 @@ fn prune_client_flows(flows: &Arc<Mutex<HashMap<u32, ClientFlow>>>) {
     flows.retain(|_, flow| flow.last_seen.elapsed() < FLOW_IDLE_TIMEOUT);
 }
 
-async fn connect_udp_target(rule: &Publish) -> std::io::Result<UdpSocket> {
-    let target = tokio::net::lookup_host(rule.target())
+async fn resolve_udp_target(rule: &Publish) -> std::io::Result<SocketAddr> {
+    tokio::net::lookup_host(rule.target())
         .await?
         .next()
         .ok_or_else(|| {
@@ -560,7 +653,10 @@ async fn connect_udp_target(rule: &Publish) -> std::io::Result<UdpSocket> {
                 std::io::ErrorKind::NotFound,
                 format!("no address found for target `{}`", rule.target_host),
             )
-        })?;
+        })
+}
+
+async fn connect_udp_target(target: SocketAddr) -> std::io::Result<UdpSocket> {
     let bind: SocketAddr = if target.is_ipv6() {
         "[::]:0".parse().unwrap()
     } else {
@@ -619,13 +715,17 @@ impl ServerUdpState {
 /// Handle one client connection on the relay server: read the control
 /// stream, bind the publish rules, then forward until the client goes
 /// away. Dropping this future's tasks frees every bound listener.
+#[tracing::instrument(skip_all)]
 async fn handle_server_connection(
     connection: Connection,
     auth: Option<TokenConfig>,
     default_listen_ip: Option<IpAddr>,
 ) -> Result<()> {
     let remote = connection.remote_address();
-    let (mut send, mut recv) = connection.accept_bi().await?;
+    let (mut send, recv) = connection.accept_bi().await?;
+    // The control stream carries only lines (auth token, publish
+    // rules); buffer it so each line costs one poll, not one per byte.
+    let mut recv = BufReader::with_capacity(8192, recv);
     info!(remote = %remote, "client connected");
 
     // The control stream opens with the auth line. When token auth is
@@ -654,8 +754,9 @@ async fn handle_server_connection(
             }
             None => {
                 warn!(remote = %remote, "client presented no valid token");
-                let _ = send.write_all(b"err auth unauthorized\n").await;
-                let _ = send.flush().await;
+                let _ = send
+                    .write_chunk(Bytes::from_static(b"err auth unauthorized\n"))
+                    .await;
                 let _ = send.finish();
                 // Give the client a moment to read the line above:
                 // closing immediately can discard stream data it has
@@ -714,6 +815,7 @@ async fn handle_server_connection(
         bound.push(result);
     }
 
+    let mut out = Vec::new();
     for (index, result) in bound.iter().enumerate() {
         let line = encode_bind_result(
             index,
@@ -722,15 +824,9 @@ async fn handle_server_connection(
                 .map(|_| ())
                 .map_err(|message| message.clone()),
         );
-        if send
-            .write_all(format!("{line}\n").as_bytes())
-            .await
-            .is_err()
-        {
-            break;
-        }
+        out.extend_from_slice(format!("{line}\n").as_bytes());
     }
-    let _ = send.flush().await;
+    let _ = send.write_chunk(Bytes::from(out)).await;
     let _ = send.finish();
 
     let mut tasks = Vec::new();
@@ -886,14 +982,13 @@ async fn run_server_tcp_accepts(connection: Connection, rule_id: u32, listener: 
                 }
             };
             if send
-                .write_all(format!("{rule_id}\n").as_bytes())
+                .write_chunk(Bytes::from(format!("{rule_id}\n")))
                 .await
                 .is_err()
             {
                 return;
             }
-            let _ = send.flush().await;
-            if let Err(error) = forward_tcp(rule_id, tcp, send, recv).await {
+            if let Err(error) = forward_tcp(rule_id, tcp, send, recv, Bytes::new()).await {
                 debug!(rule_id, %error, "forwarded TCP connection ended");
             }
         });
@@ -909,29 +1004,45 @@ async fn run_server_udp_socket(
     socket: Arc<UdpSocket>,
 ) {
     let mut buf = vec![0u8; 65535];
+    // One reusable prune timer instead of a fresh timeout per recv.
+    let prune_timer = tokio::time::sleep(Duration::from_secs(5));
+    tokio::pin!(prune_timer);
+    let mut max_len = FALLBACK_MAX_DATAGRAM;
     loop {
-        match tokio::time::timeout(Duration::from_secs(5), socket.recv_from(&mut buf)).await {
-            Err(_) => {
-                state.lock().expect("server flow lock poisoned").prune();
-            }
-            Ok(Err(error)) => {
-                warn!(rule_id, %error, "UDP receive failed");
-                break;
-            }
-            Ok(Ok((n, source))) => {
+        tokio::select! {
+            biased;
+            res = socket.recv_from(&mut buf) => {
+                let (n, source) = match res {
+                    Ok(received) => received,
+                    Err(error) => {
+                        warn!(rule_id, %error, "UDP receive failed");
+                        break;
+                    }
+                };
                 let flow_id = {
                     let mut state = state.lock().expect("server flow lock poisoned");
                     state.flow_for(rule_id, source)
                 };
                 trace!(rule_id, flow_id, %source, len = n, "forwarding datagram to client");
                 let data = encode_datagram(rule_id, flow_id, &buf[..n]);
-                if data.len() > max_datagram_size(&connection) {
-                    warn!(rule_id, %source, "dropping oversized UDP datagram");
-                    continue;
+                if data.len() > max_len {
+                    max_len = connection
+                        .max_datagram_size()
+                        .unwrap_or(FALLBACK_MAX_DATAGRAM);
+                    if data.len() > max_len {
+                        warn!(rule_id, %source, "dropping oversized UDP datagram");
+                        continue;
+                    }
                 }
                 if let Err(error) = connection.send_datagram(Bytes::from(data)) {
                     debug!(rule_id, %error, "failed to send forwarded UDP datagram");
                 }
+            }
+            _ = &mut prune_timer => {
+                state.lock().expect("server flow lock poisoned").prune();
+                prune_timer
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + Duration::from_secs(5));
             }
         }
     }
@@ -969,16 +1080,17 @@ async fn run_server_datagrams(
             continue;
         };
         trace!(rule_id, flow_id, %source, len = payload.len(), "delivering datagram to source");
-        if let Err(error) = socket.send_to(payload, source).await {
+        let sent = match socket.try_send_to(payload, source) {
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                socket.send_to(payload, source).await.map(|_| ())
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = sent {
             debug!(rule_id, %source, %error, "failed to deliver UDP reply");
         }
     }
-}
-
-fn max_datagram_size(connection: &Connection) -> usize {
-    connection
-        .max_datagram_size()
-        .unwrap_or(FALLBACK_MAX_DATAGRAM)
 }
 
 #[cfg(test)]

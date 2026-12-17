@@ -29,7 +29,7 @@
 
 use std::io;
 
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 
 /// Length of the datagram header (`$rule_id` and `$flow_id`, 4 bytes each).
 pub const DATAGRAM_HEADER_LEN: usize = 8;
@@ -109,22 +109,40 @@ pub fn parse_bind_result(line: &str) -> Option<(usize, Result<(), String>)> {
 
 /// Read one newline-terminated line. Returns an empty string at end of
 /// stream, which callers treat as the end of a line-framed sequence.
-pub async fn read_line<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<String> {
+///
+/// The reader must be buffered (`tokio::io::BufReader`): bytes past
+/// the newline stay in its buffer for the next call.
+pub async fn read_line<R: AsyncBufRead + Unpin>(reader: &mut R) -> io::Result<String> {
     let mut line = Vec::new();
-    let mut byte = [0u8; 1];
     loop {
-        if reader.read_exact(&mut byte).await.is_err() {
-            break;
-        }
-        if byte[0] == b'\n' {
-            break;
-        }
-        line.push(byte[0]);
+        // Copy out of the fill buffer first so `consume` can take `&mut`
+        // the reader, and check the length as we go so a peer that never
+        // sends a newline cannot grow `line` without bound.
+        let (consume, found_newline) = {
+            let buf = reader.fill_buf().await?;
+            if buf.is_empty() {
+                break;
+            }
+            match buf.iter().position(|byte| *byte == b'\n') {
+                Some(pos) => {
+                    line.extend_from_slice(&buf[..pos]);
+                    (pos + 1, true)
+                }
+                None => {
+                    line.extend_from_slice(buf);
+                    (buf.len(), false)
+                }
+            }
+        };
+        reader.consume(consume);
         if line.len() > MAX_LINE_LEN {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "line exceeds maximum length",
             ));
+        }
+        if found_newline {
+            break;
         }
     }
     if line.last() == Some(&b'\r') {

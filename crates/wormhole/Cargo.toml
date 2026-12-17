@@ -9,4 +9,11 @@ stable-eyre.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+tracing-tracy = { workspace = true, optional = true }
 wormhole-core.workspace = true
+
+[features]
+# Tracy profiling client (off by default). Enable with
+# `--features tracy` and run with `WORMHOLE_TRACY=1` to stream
+# tracing spans to a Tracy server.
+tracy = ["dep:tracing-tracy"]

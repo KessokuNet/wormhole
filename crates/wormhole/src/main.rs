@@ -80,6 +80,20 @@ fn init_tracing() {
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_FILTER));
     // Logs go to stderr so stdout stays usable for machine output,
     // notably the token printed by `token mint`.
+    #[cfg(feature = "tracy")]
+    if std::env::var_os("WORMHOLE_TRACY").is_some_and(|value| value == "1") {
+        use tracing_subscriber::layer::{Layer, SubscriberExt};
+        use tracing_subscriber::util::SubscriberInitExt;
+        let _ = tracing_subscriber::registry()
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(std::io::stderr)
+                    .with_filter(filter),
+            )
+            .with(tracing_tracy::TracyLayer::default())
+            .try_init();
+        return;
+    }
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)

@@ -15,9 +15,10 @@ const DEFAULT_CA_KEY_OUT: &str = "ca.key";
 
 #[derive(Debug, Subcommand)]
 pub enum KeyCommand {
-    /// Generate a certificate and private key
+    /// Generate a server (end-entity) certificate and private key
     ///
-    /// By default the certificate is self-signed. With `--ca-cert` and
+    /// This does not create a CA; use `generate-ca` for that. By
+    /// default the certificate is self-signed. With `--ca-cert` and
     /// `--ca-key` it is signed by that external CA instead, so clients
     /// trusting the CA accept it. `$hostname` may be repeated; it
     /// becomes a subject alternative name, and clients must dial one
@@ -43,10 +44,12 @@ pub enum KeyCommand {
         #[arg(long = "ca-key", value_name = "PATH", requires = "ca_cert")]
         ca_key: Option<PathBuf>,
     },
-    /// Generate a new certificate authority
+    /// Generate a certificate authority (CA) certificate and key
     ///
-    /// Sign certificates with `key generate --ca-cert/--ca-key`, and
-    /// give this certificate file to clients as `--tls-ca`.
+    /// The CA can sign server certificates with
+    /// `key generate --ca-cert/--ca-key`, and acts as the trust root
+    /// clients pass as `--tls-ca`. It is not itself a server
+    /// certificate: issue a leaf with `generate` for the relay.
     GenerateCa {
         /// CA certificate output file (PEM)
         #[arg(long = "cert-out", default_value = DEFAULT_CA_CERT_OUT, value_name = "PATH")]

@@ -143,23 +143,35 @@ wormhole token keygen
 ```
 
 This writes `token.key` (private, mode `0600`) and `token.pub`
-(public). Keep `token.key` with the minter. Node A gets `token.pub`
-only, as `--token-key`. The server refuses to start if `--token-key`
-points at a private key file.
+(public), an ML-DSA-65 key pair (FIPS 204, post-quantum). Keep
+`token.key` with the minter. Node A gets `token.pub` only, as
+`--token-key`. The server refuses to start if `--token-key` points
+at a private key file, or at a key of the wrong algorithm: each
+flag takes exactly one algorithm, and the server checks the key
+parses as that algorithm before it binds its transport.
+
+`wormhole token keygen --alg EdDSA` writes a legacy Ed25519 pair
+instead. Its public key goes to Node A as `--token-key-ed25519`,
+and tokens minted with it need `--alg EdDSA` on `token mint` too.
+ML-DSA-65 is the default; use the Ed25519 form only to accept
+tokens minted with an existing Ed25519 key during rotation
+(see Rotation).
 
 Mint one token per client, with an expiry and every publish rule
 that client may request:
 
 ```sh
 TOKEN=$(wormhole token mint --key token.key \
-    --subject alice --ttl 1h -p 8080:127.0.0.1:3000)
+    --subject alice --ttl 1h --allow 8080:127.0.0.1:3000)
 ```
 
 > [!NOTE]
 > Token logs go to stderr, so the command substitution above captures
 > only the token itself. Print its first characters to sanity-check
 > it: `echo "$TOKEN" | cut -c1-30` should start with
-> `eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSJ9`.
+> `eyJ0eXAiOiJKV1QiLCJhbGciOiJNTC1EU0EtNjUifQ` (the base64 of the
+> `ML-DSA-65` JOSE header). A legacy Ed25519 token starts with
+> `eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSJ9` instead.
 
 The `--subject` value is any name you choose for this client, for
 example your username or the machine's hostname. Nothing checks it
@@ -300,9 +312,19 @@ Expected: the Python directory listing, and the server log shows
   the client. The old token stays valid until it expires; there is
   no revocation list.
 - **Signing key compromise:** run `wormhole token keygen` for a new
-  pair, deploy the new `token.pub` to Node A and restart the relay,
-  then mint and distribute fresh client tokens. Tokens signed by
-  the old key stop verifying as soon as the relay restarts.
+  pair, deploy the new `token.pub` to Node A (in the flag matching
+  its algorithm) and restart the relay, then mint and distribute
+  fresh client tokens. Tokens signed by the old key stop verifying
+  as soon as the relay restarts.
+- **Algorithm change (Ed25519 to ML-DSA-65):** generate an
+  ML-DSA-65 pair and deploy its public key as `--token-key` on
+  Node A while keeping the Ed25519 public key as
+  `--token-key-ed25519`, then restart the relay. The server reads
+  the `alg` from each token's header and verifies it against the
+  matching slot, so old and new tokens both work during the
+  changeover. Mint fresh ML-DSA-65 tokens and restart each client
+  on one, then drop `--token-key-ed25519` and restart the relay
+  again. Ed25519 tokens stop verifying at that point.
 - **Certificate expiry or reissue:** move the old `wormhole.crt` and
   `wormhole.key` aside (generation never overwrites), issue a new
   pair with the same `--hostname` values, copy the new certificate

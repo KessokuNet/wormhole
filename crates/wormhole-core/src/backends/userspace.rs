@@ -1142,12 +1142,15 @@ mod tests {
             }],
             Some(expires_at),
         );
-        let token = crate::crypto::mint_token(&private_pem, &claims).unwrap();
-        let auth = crate::crypto::TokenConfig {
-            public_key_pem: public_pem,
-            issuer: "wormhole".to_owned(),
-            audience: "wormhole-relay".to_owned(),
-        };
+        let token =
+            crate::crypto::mint_token(&private_pem, &claims, crate::crypto::TokenAlg::MlDsa65)
+                .unwrap();
+        let auth = crate::crypto::TokenConfig::single(
+            crate::crypto::TokenAlg::MlDsa65,
+            public_pem,
+            "wormhole".to_owned(),
+            "wormhole-relay".to_owned(),
+        );
 
         let server_endpoint =
             quic::server_endpoint("127.0.0.1:0".parse().unwrap(), &identity).unwrap();

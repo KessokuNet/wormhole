@@ -16,6 +16,7 @@ const BACKEND_ENV: &str = "WORMHOLE_BACKEND";
 const TLS_CERT_ENV: &str = "WORMHOLE_TLS_CERT";
 const TLS_KEY_ENV: &str = "WORMHOLE_TLS_KEY";
 const TOKEN_KEY_ENV: &str = "WORMHOLE_TOKEN_KEY";
+const TOKEN_KEY_ED25519_ENV: &str = "WORMHOLE_TOKEN_KEY_ED25519";
 const TOKEN_ISSUER_ENV: &str = "WORMHOLE_TOKEN_ISSUER";
 const TOKEN_AUDIENCE_ENV: &str = "WORMHOLE_TOKEN_AUDIENCE";
 const DEFAULT_LISTEN_IP_ENV: &str = "WORMHOLE_DEFAULT_LISTEN_IP";
@@ -55,14 +56,22 @@ pub struct ServerArgs {
     /// Must be given together with `--tls-cert`.
     #[arg(env = TLS_KEY_ENV, long = "tls-key", value_name = "PATH", requires = "tls_cert")]
     tls_key: Option<PathBuf>,
-    /// Token signing public key file (PEM) required from clients
+    /// ML-DSA-65 token signing public key file (PEM) required from clients
     ///
     /// With this flag, a client must present a JWT signed by the
     /// matching private key (see `wormhole token mint`), and the
     /// server binds only the publish rules the token authorizes.
-    /// Without it, any client may publish any port.
+    /// Without any token key flag, any client may publish any port.
     #[arg(env = TOKEN_KEY_ENV, long = "token-key", value_name = "PATH")]
     token_key: Option<PathBuf>,
+    /// Legacy Ed25519 token signing public key file (PEM)
+    ///
+    /// Also accept Ed25519-signed tokens (the `EdDSA` JOSE
+    /// algorithm) next to `--token-key`, for rotation: clients can
+    /// be moved to ML-DSA-65 tokens one at a time, and this flag is
+    /// dropped once no Ed25519 tokens remain in use.
+    #[arg(env = TOKEN_KEY_ED25519_ENV, long = "token-key-ed25519", value_name = "PATH")]
+    token_key_ed25519: Option<PathBuf>,
     /// Required token issuer (`iss` claim)
     #[arg(env = TOKEN_ISSUER_ENV, long = "token-issuer", default_value = crypto::DEFAULT_TOKEN_ISSUER)]
     token_issuer: String,
@@ -85,6 +94,7 @@ pub async fn run(args: ServerArgs) -> Result<()> {
         tls_cert,
         tls_key,
         token_key,
+        token_key_ed25519,
         token_issuer,
         token_audience,
         default_listen_ip,
@@ -102,32 +112,33 @@ pub async fn run(args: ServerArgs) -> Result<()> {
             crypto::generate_self_signed()?
         }
     };
+    // Build and validate token auth before binding the transport,
+    // so a bad key file fails without opening the socket.
+    let ml_dsa_public_key_pem = match &token_key {
+        Some(path) => Some(read_public_key(path, "--token-key")?),
+        None => None,
+    };
+    let ed25519_public_key_pem = match &token_key_ed25519 {
+        Some(path) => Some(read_public_key(path, "--token-key-ed25519")?),
+        None => None,
+    };
+    let auth = if ml_dsa_public_key_pem.is_some() || ed25519_public_key_pem.is_some() {
+        let config = crypto::TokenConfig {
+            ml_dsa_public_key_pem,
+            ed25519_public_key_pem,
+            issuer: token_issuer,
+            audience: token_audience,
+        };
+        // A key in the wrong slot (or a malformed file) fails here,
+        // at startup, instead of rejecting every token at runtime.
+        config.validate()?;
+        Some(config)
+    } else {
+        tracing::warn!("token authentication disabled: any client may publish any port");
+        None
+    };
     let endpoint = quic::server_endpoint(transport_bind, &identity)?;
     tracing::info!(local_addr = %endpoint.local_addr()?, "QUIC transport endpoint ready");
-
-    let auth = match &token_key {
-        Some(path) => {
-            let public_key_pem = std::fs::read_to_string(path)?;
-            // Catch the common mix-up at startup: the verification
-            // key must be the public half (token.pub), not the
-            // signing private key (token.key).
-            if public_key_pem.contains("PRIVATE KEY") {
-                return Err(eyre!(
-                    "--token-key {} is a private key file; pass the public key file instead",
-                    path.display()
-                ));
-            }
-            Some(crypto::TokenConfig {
-                public_key_pem,
-                issuer: token_issuer,
-                audience: token_audience,
-            })
-        }
-        None => {
-            tracing::warn!("token authentication disabled: any client may publish any port");
-            None
-        }
-    };
     let run = forwarding.run_server(endpoint.clone(), auth, default_listen_ip);
     tokio::pin!(run);
     tokio::select! {
@@ -137,4 +148,18 @@ pub async fn run(args: ServerArgs) -> Result<()> {
     endpoint.close(0u32.into(), b"shutdown");
     tracing::info!("shutdown complete");
     Ok(())
+}
+
+/// Read a token verification (public) key file. Catch the common
+/// mix-up at startup: the verification key must be the public half
+/// (token.pub), not the signing private key (token.key).
+fn read_public_key(path: &std::path::Path, flag: &str) -> Result<String> {
+    let public_key_pem = std::fs::read_to_string(path)?;
+    if public_key_pem.contains("PRIVATE KEY") {
+        return Err(eyre!(
+            "{flag} {} is a private key file; pass the public key file instead",
+            path.display()
+        ));
+    }
+    Ok(public_key_pem)
 }

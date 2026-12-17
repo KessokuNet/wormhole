@@ -1,4 +1,5 @@
-//! `wormhole token`: Ed25519 signing keys and JWT minting.
+//! `wormhole token`: signing keys (ML-DSA-65 by default, legacy
+//! Ed25519 on request) and JWT minting.
 
 use std::path::PathBuf;
 
@@ -13,11 +14,17 @@ const DEFAULT_PUBLIC_OUT: &str = "token.pub";
 
 #[derive(Debug, Subcommand)]
 pub enum TokenCommand {
-    /// Generate a new Ed25519 signing key pair for minting tokens
+    /// Generate a new signing key pair for minting tokens
     ///
     /// Keep the private key with whoever mints tokens. Give the
-    /// public key file to the relay server as `--token-key`.
+    /// public key file to the relay server (as `--token-key` for
+    /// ML-DSA-65, or `--token-key-ed25519` for a legacy Ed25519 key).
+    /// The default algorithm is ML-DSA-65; pass `--alg EdDSA` only
+    /// to mint legacy keys during rotation.
     Keygen {
+        /// Signing algorithm for the new key pair
+        #[arg(long = "alg", default_value_t = crypto::TokenAlg::MlDsa65, value_name = "ALG")]
+        alg: crypto::TokenAlg,
         /// Signing (private) key output file (PEM, mode 0600)
         #[arg(long = "private-out", default_value = DEFAULT_PRIVATE_OUT, value_name = "PATH")]
         private_out: PathBuf,
@@ -37,6 +44,11 @@ pub enum TokenCommand {
         /// Signing (private) key file (PEM) from `token keygen`
         #[arg(long = "key", required = true, value_name = "PATH")]
         key: PathBuf,
+        /// Signing algorithm of the key file; must match `--key`
+        /// (ML-DSA-65 keys minted with the default, Ed25519 keys
+        /// need `--alg EdDSA`)
+        #[arg(long = "alg", default_value_t = crypto::TokenAlg::MlDsa65, value_name = "ALG")]
+        alg: crypto::TokenAlg,
         /// Client identity (`sub` claim)
         #[arg(long = "subject", required = true, value_name = "NAME")]
         subject: String,
@@ -66,10 +78,11 @@ pub enum TokenCommand {
 pub fn run(command: TokenCommand) -> Result<()> {
     match command {
         TokenCommand::Keygen {
+            alg,
             private_out,
             public_out,
         } => {
-            let (private_pem, public_pem) = crypto::generate_signing_key()?;
+            let (private_pem, public_pem) = crypto::generate_signing_key_for(alg)?;
             write_pem_file(&private_out, &private_pem, true)?;
             write_pem_file(&public_out, &public_pem, false)?;
             // Plain prints, not logs: stdout stays usable for capture.
@@ -78,6 +91,7 @@ pub fn run(command: TokenCommand) -> Result<()> {
         }
         TokenCommand::Mint {
             key,
+            alg,
             subject,
             allow,
             ttl,
@@ -102,7 +116,11 @@ pub fn run(command: TokenCommand) -> Result<()> {
                 rules.push(crypto::parse_allow_rule(spec)?);
             }
             let claims = crypto::new_token_claims(&subject, &issuer, &audience, rules, expires_at);
-            let token = crypto::mint_token(&signing_key_pem, &claims)?;
+            let token = crypto::mint_token(&signing_key_pem, &claims, alg).map_err(|error| {
+                eyre!(
+                    "minting with {alg} failed ({error}); check that --alg matches the key given by --key"
+                )
+            })?;
             // The token is the only thing on stdout, so callers can
             // capture it with plain redirection.
             println!("{token}");

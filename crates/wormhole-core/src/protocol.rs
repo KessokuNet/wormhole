@@ -34,8 +34,10 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 /// Length of the datagram header (`$rule_id` and `$flow_id`, 4 bytes each).
 pub const DATAGRAM_HEADER_LEN: usize = 8;
 
-/// Upper bound for one control or stream-header line.
-pub const MAX_LINE_LEN: usize = 8192;
+/// Upper bound for one control or stream-header line. The auth
+/// line carries a whole JWT: an ML-DSA-65 signature alone is
+/// about 4.4 KB base64, and the claims add more.
+pub const MAX_LINE_LEN: usize = 32768;
 
 pub fn encode_datagram(rule_id: u32, flow_id: u32, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(DATAGRAM_HEADER_LEN + payload.len());

@@ -4,7 +4,9 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+base64.workspace = true
 bytes.workspace = true
+ml-dsa.workspace = true
 enum_dispatch.workspace = true
 jsonwebtoken.workspace = true
 serde.workspace = true

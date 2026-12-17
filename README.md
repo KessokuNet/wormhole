@@ -25,7 +25,8 @@ as `--ca-cert/--ca-key` inputs too. Key files are written with mode
 
 ## Tokens
 
-A relay server can require client tokens (JWT, Ed25519-signed). The
+A relay server can require client tokens (JWT, ML-DSA-65-signed;
+legacy Ed25519 tokens are accepted during key rotation). The
 server holds only the public key; whoever mints tokens holds the
 private key:
 

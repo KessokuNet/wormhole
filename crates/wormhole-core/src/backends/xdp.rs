@@ -1,5 +1,7 @@
 //! XDP/eBPF forwarding backend (UNIMPLEMENTED)
 
+use std::net::IpAddr;
+
 use quinn::Endpoint;
 
 use super::ForwardingBackendTrait;
@@ -11,7 +13,12 @@ use crate::publish::Publish;
 pub struct XdpEbpfBackend;
 
 impl ForwardingBackendTrait for XdpEbpfBackend {
-    async fn run_server(self, _endpoint: Endpoint, _auth: Option<TokenConfig>) -> Result<()> {
+    async fn run_server(
+        self,
+        _endpoint: Endpoint,
+        _auth: Option<TokenConfig>,
+        _default_listen_ip: Option<IpAddr>,
+    ) -> Result<()> {
         unimplemented!("XDP/eBPF forwarding backend is not implemented")
     }
 

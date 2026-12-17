@@ -10,6 +10,7 @@
 //! on both sides.
 
 use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -29,7 +30,7 @@ use crate::protocol::{
     decode_datagram, encode_auth_line, encode_bind_result, encode_datagram, parse_auth_line,
     parse_bind_result, read_line,
 };
-use crate::publish::{Protocol, Publish};
+use crate::publish::{DEFAULT_LISTEN_IP, Protocol, Publish};
 use crate::quic;
 
 /// Idle time after which a UDP flow expires on both sides.
@@ -156,7 +157,12 @@ impl ForwardingBackendTrait for QuicUserspaceBackend {
     /// endpoint closes. Each connection owns the listeners it publishes.
     /// With `auth`, a client must present a valid token before any rule
     /// is bound, and only rules the token authorizes are accepted.
-    async fn run_server(self, endpoint: Endpoint, auth: Option<TokenConfig>) -> Result<()> {
+    async fn run_server(
+        self,
+        endpoint: Endpoint,
+        auth: Option<TokenConfig>,
+        default_listen_ip: Option<IpAddr>,
+    ) -> Result<()> {
         while let Some(incoming) = endpoint.accept().await {
             let connection = match incoming.await {
                 Ok(connection) => connection,
@@ -167,7 +173,9 @@ impl ForwardingBackendTrait for QuicUserspaceBackend {
             };
             let auth = auth.clone();
             tokio::spawn(async move {
-                if let Err(error) = handle_server_connection(connection, auth).await {
+                if let Err(error) =
+                    handle_server_connection(connection, auth, default_listen_ip).await
+                {
                     debug!(%error, "relay connection ended");
                 }
             });
@@ -597,7 +605,11 @@ impl ServerUdpState {
 /// Handle one client connection on the relay server: read the control
 /// stream, bind the publish rules, then forward until the client goes
 /// away. Dropping this future's tasks frees every bound listener.
-async fn handle_server_connection(connection: Connection, auth: Option<TokenConfig>) -> Result<()> {
+async fn handle_server_connection(
+    connection: Connection,
+    auth: Option<TokenConfig>,
+    default_listen_ip: Option<IpAddr>,
+) -> Result<()> {
     let remote = connection.remote_address();
     let (mut send, mut recv) = connection.accept_bi().await?;
     info!(remote = %remote, "client connected");
@@ -663,7 +675,19 @@ async fn handle_server_connection(connection: Connection, auth: Option<TokenConf
     let mut bound: Vec<std::result::Result<BoundRule, String>> = Vec::with_capacity(rules.len());
     for rule in &rules {
         let result = match rule {
-            Ok(rule) => BoundRule::bind(rule).map_err(|error| error.to_string()),
+            Ok(rule) => {
+                // A rule without a listen IP arrives as the wildcard
+                // default; the server's --default-listen-ip replaces
+                // it at bind time. Authorization above already ran
+                // against the rule as requested.
+                let mut effective = rule.clone();
+                if effective.listen.ip() == DEFAULT_LISTEN_IP
+                    && let Some(ip) = default_listen_ip
+                {
+                    effective.listen.set_ip(ip);
+                }
+                BoundRule::bind(&effective).map_err(|error| error.to_string())
+            }
             Err(message) => Err(message.clone()),
         };
         bound.push(result);
@@ -1007,8 +1031,11 @@ mod tests {
             quic::server_endpoint("127.0.0.1:0".parse().unwrap(), &identity).unwrap();
         let transport_addr = server_endpoint.local_addr().unwrap();
         let server_task = tokio::spawn(
-            crate::backends::ForwardingBackend::QuicUserspace(QuicUserspaceBackend)
-                .run_server(server_endpoint, None),
+            crate::backends::ForwardingBackend::QuicUserspace(QuicUserspaceBackend).run_server(
+                server_endpoint,
+                None,
+                None,
+            ),
         );
 
         let client_endpoint = quic::client_endpoint("127.0.0.1:0".parse().unwrap(), None).unwrap();
@@ -1102,8 +1129,11 @@ mod tests {
             quic::server_endpoint("127.0.0.1:0".parse().unwrap(), &identity).unwrap();
         let transport_addr = server_endpoint.local_addr().unwrap();
         let server_task = tokio::spawn(
-            crate::backends::ForwardingBackend::QuicUserspace(QuicUserspaceBackend)
-                .run_server(server_endpoint, Some(auth)),
+            crate::backends::ForwardingBackend::QuicUserspace(QuicUserspaceBackend).run_server(
+                server_endpoint,
+                Some(auth),
+                None,
+            ),
         );
 
         let client_endpoint = quic::client_endpoint("127.0.0.1:0".parse().unwrap(), None).unwrap();
@@ -1165,6 +1195,68 @@ mod tests {
         assert!(reconnect_backoff(0) < Duration::from_secs(2));
         assert!(reconnect_backoff(10) >= Duration::from_secs(30));
         assert!(reconnect_backoff(u32::MAX) >= Duration::from_secs(30));
+    }
+
+    #[tokio::test]
+    async fn server_default_listen_ip_replaces_wildcard() {
+        let identity = crate::crypto::generate_self_signed().unwrap();
+
+        let tcp_listen = free_tcp_port().await;
+        let tcp_target = spawn_tcp_echo().await;
+        let mut rule = publish(tcp_listen, tcp_target, Protocol::Tcp);
+        rule.listen.set_ip(IpAddr::from([0, 0, 0, 0]));
+
+        let server_endpoint =
+            quic::server_endpoint("127.0.0.1:0".parse().unwrap(), &identity).unwrap();
+        let transport_addr = server_endpoint.local_addr().unwrap();
+        let server_task = tokio::spawn(
+            crate::backends::ForwardingBackend::QuicUserspace(QuicUserspaceBackend).run_server(
+                server_endpoint,
+                None,
+                Some("127.0.0.1".parse().unwrap()),
+            ),
+        );
+
+        let client_endpoint = quic::client_endpoint("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let client_task = tokio::spawn(
+            crate::backends::ForwardingBackend::QuicUserspace(QuicUserspaceBackend).run_client(
+                client_endpoint,
+                transport_addr.to_string(),
+                None,
+                vec![rule],
+            ),
+        );
+
+        // Reachable on the configured default address...
+        let loopback: SocketAddr = format!("127.0.0.1:{tcp_listen}").parse().unwrap();
+        let mut echoed = Vec::new();
+        for _ in 0..50 {
+            if let Ok(mut stream) = TcpStream::connect(loopback).await {
+                let _ = stream.write_all(b"ping-tcp").await;
+                let mut buf = vec![0u8; 8];
+                let read =
+                    tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut buf)).await;
+                if let Ok(Ok(_)) = read {
+                    echoed = buf;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(&echoed, b"ping-tcp");
+
+        // ...but not on another loopback address, which a wildcard
+        // bind would have accepted.
+        let other_loopback: SocketAddr = format!("127.0.0.2:{tcp_listen}").parse().unwrap();
+        let attempt =
+            tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(other_loopback)).await;
+        assert!(
+            !matches!(attempt, Ok(Ok(_))),
+            "wildcard rule must bind only the default listen IP"
+        );
+
+        client_task.abort();
+        server_task.abort();
     }
 
     #[test]

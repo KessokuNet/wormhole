@@ -1,6 +1,7 @@
 //! Forwarding backend selection for publish rules.
 
 use std::fmt;
+use std::net::IpAddr;
 use std::str::FromStr;
 
 use enum_dispatch::enum_dispatch;
@@ -66,6 +67,7 @@ pub trait ForwardingBackendTrait {
         self,
         endpoint: Endpoint,
         auth: Option<TokenConfig>,
+        default_listen_ip: Option<IpAddr>,
     ) -> crate::error::Result<()>;
 
     /// Connect to a relay server and forward `rules` to their local
@@ -139,6 +141,6 @@ mod tests {
     async fn xdp_backend_forwards_to_unimplemented() {
         let backend = ForwardingBackend::new(BackendKind::XdpEbpf);
         let endpoint = crate::quic::client_endpoint("127.0.0.1:0".parse().unwrap(), None).unwrap();
-        backend.run_server(endpoint, None).await.unwrap();
+        backend.run_server(endpoint, None, None).await.unwrap();
     }
 }

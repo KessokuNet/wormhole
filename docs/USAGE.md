@@ -144,6 +144,9 @@ python3 -m http.server 3000 --bind
   default level is `info`.
 - A rule whose listen port is taken reports `address already in use`
   for that rule only; other rules still bind.
+- `server --default-listen-ip $listen_ip` changes the bind address
+  for rules that do not name a listen IP, which otherwise bind the
+  wildcard `0.0.0.0`.
 - The server logs each bound advert with its subject and full rule,
   for example `advert=[0.0.0.0:8888]:[127.0.0.1:3000]/tcp`, and lists
   all adverts it released when a client disconnects. `subject=-`

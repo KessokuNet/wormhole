@@ -36,7 +36,9 @@ The two forms may not be mixed within one spec, and a bracketed spec must
 have exactly two groups, listen first, target second.
 
 In the flat form, omitted fields default as follows: `$listen_ip` ->
-`0.0.0.0`, `$target_host` -> `127.0.0.1`, `$protocol` -> `tcp`. The same
+`0.0.0.0`, `$target_host` -> `127.0.0.1`, `$protocol` -> `tcp`. A relay
+server started with `--default-listen-ip $listen_ip` binds that address
+instead of `0.0.0.0` for rules that omit `$listen_ip`. The same
 defaults apply to omitted hosts inside bracketed endpoints. Accepted
 flat shapes are `$listen_port:$target_host:$target_port`,
 `$listen_ip:$listen_port:$target_host:$target_port`, `$listen_port:$target_port`,

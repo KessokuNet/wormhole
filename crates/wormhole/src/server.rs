@@ -1,6 +1,6 @@
 //! `wormhole server`: the relay server.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
 use clap::Args;
@@ -58,6 +58,13 @@ pub struct ServerArgs {
     /// Required token audience (`aud` claim)
     #[arg(long = "token-audience", default_value = crypto::DEFAULT_TOKEN_AUDIENCE)]
     token_audience: String,
+    /// Listen IP for forwarded ports whose publish rule names none
+    ///
+    /// A publish rule without a listen IP binds `0.0.0.0` by default.
+    /// Set this, for example to `127.0.0.1`, to bind that address
+    /// instead. Rules that name a listen IP explicitly are unaffected.
+    #[arg(long = "default-listen-ip", value_name = "IP")]
+    default_listen_ip: Option<IpAddr>,
 }
 
 pub async fn run(args: ServerArgs) -> Result<()> {
@@ -69,6 +76,7 @@ pub async fn run(args: ServerArgs) -> Result<()> {
         token_key,
         token_issuer,
         token_audience,
+        default_listen_ip,
     } = args;
 
     let forwarding = ForwardingBackend::new(backend);
@@ -97,7 +105,7 @@ pub async fn run(args: ServerArgs) -> Result<()> {
             None
         }
     };
-    let run = forwarding.run_server(endpoint.clone(), auth);
+    let run = forwarding.run_server(endpoint.clone(), auth, default_listen_ip);
     tokio::pin!(run);
     tokio::select! {
         result = &mut run => result?,

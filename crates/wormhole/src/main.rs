@@ -1,0 +1,118 @@
+use std::net::SocketAddr;
+
+use clap::{Parser, Subcommand};
+use stable_eyre::eyre::Result;
+use tracing_subscriber::EnvFilter;
+use wormhole_core::publish::Publish;
+use wormhole_core::quic;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "wormhole",
+    version,
+    about = "L4 reverse tunnel over QUIC",
+    long_about = "Wormhole is an L4 reverse tunnel over QUIC.\n\nThe relay server is the server side of the tunnel; the client is the ingress endpoint that serves the actual local service.\n\nThe relay server reserves a single UDP port for the QUIC transport. Forwarded TCP service ports are separate: the client requests them over the tunnel, and the relay server listens on each one to forward traffic through to the client's local service."
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Run the relay server
+    ///
+    /// The relay server reserves one UDP port for the QUIC transport, and
+    /// listens on forwarded TCP service ports requested by the client.
+    Server {
+        /// QUIC transport listen address (UDP)
+        ///
+        /// This is the tunnel's only reserved port. It is not a forwarded
+        /// service port.
+        #[arg(
+            long = "transport-bind",
+            alias = "bind-transport",
+            default_value = "127.0.0.1:4433",
+            value_name = "ADDR"
+        )]
+        transport_bind: SocketAddr,
+    },
+    /// Run the ingress tunnel endpoint
+    ///
+    /// The client is the ingress side of the tunnel and serves the actual
+    /// local service. It connects out to the relay server to establish the
+    /// reverse tunnel, then forwards traffic arriving over the tunnel to
+    /// the local service.
+    Client {
+        /// Local QUIC transport bind address (UDP)
+        ///
+        /// This is only the local socket for the outbound QUIC connection;
+        /// it defaults to an ephemeral port and is not a forwarded service
+        /// port. Forwarded ports are configured with --publish.
+        #[arg(
+            long = "transport-bind",
+            alias = "bind-transport",
+            default_value = "127.0.0.1:0",
+            value_name = "ADDR"
+        )]
+        transport_bind: SocketAddr,
+        /// Publish a forwarded port (may be repeated)
+        ///
+        /// Uses Docker-style publish syntax:
+        /// `[[listenIP:]listenPort:]targetHost:targetPort[/protocol]`
+        ///
+        /// An equivalent bracket-grouped form wraps each endpoint:
+        /// `[listen]:[target][/protocol]` (separator colon optional).
+        ///
+        /// The listen address is on the relay server; the target is a local
+        /// service on this client. The listen IP defaults to `0.0.0.0`
+        /// and the target host defaults to `127.0.0.1`.
+        ///
+        /// Examples:
+        ///   -p 8080:127.0.0.1:80
+        ///   -p [8080]:[127.0.0.1:80]
+        ///   -p 127.0.0.1:2222:127.0.0.1:22
+        ///   -p 8080:3000
+        ///   -p 5353:127.0.0.1:53/udp
+        #[arg(short = 'p', long = "publish", value_name = "SPEC")]
+        publish: Vec<Publish>,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    stable_eyre::install()?;
+    init_tracing();
+
+    let cli = Cli::parse();
+    let identity = quic::generate_self_signed()?;
+
+    let endpoint = match cli.command {
+        Command::Server { transport_bind } => quic::server_endpoint(transport_bind, &identity)?,
+        Command::Client {
+            transport_bind,
+            publish,
+        } => {
+            if !publish.is_empty() {
+                tracing::info!(
+                    publish = ?publish,
+                    "publish rules parsed (forwarding not yet implemented)"
+                );
+            }
+            quic::client_endpoint(transport_bind, &identity)?
+        }
+    };
+
+    tracing::info!(local_addr = %endpoint.local_addr()?, "QUIC transport endpoint ready");
+
+    tokio::signal::ctrl_c().await?;
+    endpoint.close(0u32.into(), b"shutdown");
+    tracing::info!("shutdown complete");
+
+    Ok(())
+}
+
+fn init_tracing() {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    tracing_subscriber::fmt().with_env_filter(filter).init();
+}

@@ -28,12 +28,13 @@ the agent and code is required to be responsible for the code's correctness, sec
 
 ## Domain terms
 
-- **Server** = egress endpoint. **Client** = ingress endpoint serving
-  the actual local service.
+- **Relay server** = the server side (`wormhole server`). **Client** =
+  ingress endpoint serving the actual local service, and it connects
+  out to the relay server.
 - `--transport-bind` is the single reserved UDP port for the QUIC
   transport. It is not a forwarded port.
 - `-p`/`--publish` rules are forwarded ports requested by the client
-  and bound by the server. See `docs/publish.md` for the syntax and
+  and bound by the relay server. See `docs/publish.md` for the syntax and
   semantics; keep it in sync when they change.
 
 ## Code

@@ -3,3 +3,7 @@ target/
 .agents/private/
 .env
 .env.*
+
+# scripts
+#
+__pycache__/

@@ -18,3 +18,7 @@ Thumbs.db
 !.env.example
 wormhole.env
 secrets/
+
+# scripts
+#
+__pycache__/

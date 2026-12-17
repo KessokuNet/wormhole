@@ -4,6 +4,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
 use clap::Args;
+use futures_util::future::{Either, select};
 use stable_eyre::eyre::{Result, eyre};
 use wormhole_core::backends::{BackendKind, ForwardingBackend, ForwardingBackendTrait};
 use wormhole_core::crypto;
@@ -137,15 +138,16 @@ pub async fn run(args: ServerArgs) -> Result<()> {
         tracing::warn!("token authentication disabled: any client may publish any port");
         None
     };
-    let endpoint = quic::server_endpoint(transport_bind, &identity)?;
+    let endpoint = quic::server_endpoint(transport_bind, &identity).await?;
     tracing::info!(local_addr = %endpoint.local_addr()?, "QUIC transport endpoint ready");
     let run = forwarding.run_server(endpoint.clone(), auth, default_listen_ip);
-    tokio::pin!(run);
-    tokio::select! {
-        result = &mut run => result?,
-        _ = tokio::signal::ctrl_c() => {},
+    let shutdown = compio::signal::ctrl_c();
+    match select(Box::pin(run), Box::pin(shutdown)).await {
+        Either::Left((result, _)) => result?,
+        Either::Right((_, _)) => {}
     }
     endpoint.close(0u32.into(), b"shutdown");
+    let _ = endpoint.shutdown().await;
     tracing::info!("shutdown complete");
     Ok(())
 }

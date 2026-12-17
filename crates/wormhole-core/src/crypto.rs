@@ -760,7 +760,7 @@ fn new_jti() -> String {
     jti
 }
 
-#[allow(deprecated)] // quinn's default rustls-ring feature uses ring; PQ algorithms aren't needed yet
+#[allow(deprecated)] // compio-quic's default ring feature enables quinn-proto's rustls-ring; PQ algorithms aren't needed yet
 pub(crate) fn crypto_provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }

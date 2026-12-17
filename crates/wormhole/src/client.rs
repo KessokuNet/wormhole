@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::Args;
+use futures_util::future::{Either, select};
 use stable_eyre::eyre::{Result, eyre};
 use wormhole_core::backends::{BackendKind, ForwardingBackend, ForwardingBackendTrait};
 use wormhole_core::crypto;
@@ -97,14 +98,14 @@ pub async fn run(args: ClientArgs) -> Result<()> {
 
     let endpoint = if insecure_skip_verify {
         tracing::warn!("skipping relay server certificate verification");
-        quic::client_endpoint(transport_bind, None)?
+        quic::client_endpoint(transport_bind, None).await?
     } else if !tls_ca.is_empty() {
         let mut roots = Vec::with_capacity(tls_ca.len());
         for ca in &tls_ca {
             let cert_pem = std::fs::read_to_string(ca)?;
             roots.push(crypto::load_cert_pem(&cert_pem)?);
         }
-        quic::client_endpoint(transport_bind, Some(&roots))?
+        quic::client_endpoint(transport_bind, Some(&roots)).await?
     } else {
         // A locally generated certificate can never match a relay
         // server running as another process, so fail here with the
@@ -119,12 +120,13 @@ pub async fn run(args: ClientArgs) -> Result<()> {
 
     let backend = ForwardingBackend::new(BackendKind::default());
     let run = backend.run_client(endpoint.clone(), relay_addr, token, publish);
-    tokio::pin!(run);
-    tokio::select! {
-        result = &mut run => result?,
-        _ = tokio::signal::ctrl_c() => {},
+    let shutdown = compio::signal::ctrl_c();
+    match select(Box::pin(run), Box::pin(shutdown)).await {
+        Either::Left((result, _)) => result?,
+        Either::Right((_, _)) => {}
     }
     endpoint.close(0u32.into(), b"shutdown");
+    let _ = endpoint.shutdown().await;
     tracing::info!("shutdown complete");
     Ok(())
 }

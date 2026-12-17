@@ -4,8 +4,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
-use quinn::{ClientConfig, Endpoint, ServerConfig, TransportConfig};
+use compio::net::ToSocketAddrsAsync;
+use compio_quic::crypto::rustls::{QuicClientConfig, QuicServerConfig};
+use compio_quic::{ClientConfig, Endpoint, ServerConfig, TransportConfig};
 use rustls::pki_types::CertificateDer;
 
 use crate::crypto::{CertKeyPair, SkipServerCertVerifier, crypto_provider};
@@ -23,7 +24,7 @@ const MAX_BIDI_STREAMS: u32 = 1024;
 /// are dropped by the forwarding code.
 const DATAGRAM_RECEIVE_BUFFER_SIZE: usize = 1 << 20;
 
-/// Keepalive ping interval. Well below Quinn's default 30s
+/// Keepalive ping interval. Well below quinn-proto's default 30s
 /// `max_idle_timeout`, so an idle tunnel connection stays alive
 /// indefinitely while a silently dead peer is still detected when
 /// the idle timeout expires.
@@ -37,20 +38,23 @@ fn transport_config() -> Arc<TransportConfig> {
     // BBR seemed to work better than cubic for lossy paths, so we keep it by default
     match std::env::var("WORMHOLE_CC").as_deref() {
         Ok("cubic") => {
-            config
-                .congestion_controller_factory(Arc::new(quinn::congestion::CubicConfig::default()));
+            config.congestion_controller_factory(Arc::new(
+                compio_quic::congestion::CubicConfig::default(),
+            ));
         }
         Ok(other) if !other.is_empty() && other != "bbr" => {
             tracing::warn!(cc = other, "unknown WORMHOLE_CC, keeping BBR");
         }
         _ => {
-            config.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+            config.congestion_controller_factory(Arc::new(
+                compio_quic::congestion::BbrConfig::default(),
+            ));
         }
     }
     Arc::new(config)
 }
 
-pub fn server_endpoint(addr: SocketAddr, cert: &CertKeyPair) -> Result<Endpoint> {
+pub async fn server_endpoint(addr: SocketAddr, cert: &CertKeyPair) -> Result<Endpoint> {
     let mut tls_config = rustls::ServerConfig::builder_with_provider(crypto_provider())
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()
@@ -61,7 +65,9 @@ pub fn server_endpoint(addr: SocketAddr, cert: &CertKeyPair) -> Result<Endpoint>
     let mut server_config = ServerConfig::with_crypto(Arc::new(crypto));
     server_config.transport_config(transport_config());
 
-    Endpoint::server(server_config, addr).map_err(|source| Error::Bind { addr, source })
+    Endpoint::server(addr, server_config)
+        .await
+        .map_err(|source| Error::Bind { addr, source })
 }
 
 /// Build a client endpoint.
@@ -71,7 +77,7 @@ pub fn server_endpoint(addr: SocketAddr, cert: &CertKeyPair) -> Result<Endpoint>
 /// used directly as its own root. Without it, the client accepts any
 /// server certificate: encryption without authentication, for local
 /// development only.
-pub fn client_endpoint(
+pub async fn client_endpoint(
     addr: SocketAddr,
     trust: Option<&[CertificateDer<'static>]>,
 ) -> Result<Endpoint> {
@@ -96,8 +102,10 @@ pub fn client_endpoint(
     let mut client_config = ClientConfig::new(Arc::new(crypto));
     client_config.transport_config(transport_config());
 
-    let mut endpoint = Endpoint::client(addr).map_err(|source| Error::Bind { addr, source })?;
-    endpoint.set_default_client_config(client_config);
+    let mut endpoint = Endpoint::client(addr)
+        .await
+        .map_err(|source| Error::Bind { addr, source })?;
+    endpoint.default_client_config = Some(client_config);
 
     Ok(endpoint)
 }
@@ -128,15 +136,13 @@ pub fn relay_server_name(relay_addr: &str) -> String {
 /// Resolve a relay address (`host:port` or `[ipv6]:port`) to a socket
 /// address, paired with the TLS server name for the same host.
 pub async fn resolve_relay_addr(relay_addr: &str) -> Result<(SocketAddr, String)> {
-    let addr = tokio::net::lookup_host(relay_addr)
-        .await?
-        .next()
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("no address found for relay address `{relay_addr}`"),
-            )
-        })?;
+    let mut addrs = relay_addr.to_socket_addrs_async().await?;
+    let addr = addrs.next().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("no address found for relay address `{relay_addr}`"),
+        )
+    })?;
     Ok((addr, relay_server_name(relay_addr)))
 }
 

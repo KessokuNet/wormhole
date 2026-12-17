@@ -11,7 +11,15 @@ jsonwebtoken = "9"
 ml-dsa = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-quinn = "0.11"
+compio = { version = "0.20.0-beta.2", features = [
+  "bytes",
+  "macros",
+  "net",
+  "signal",
+  "time",
+] }
+compio-quic = "0.9.0-beta.2"
+futures-util = "0.3"
 rcgen = { version = "0.14", features = ["x509-parser"] }
 rustls-pemfile = "0.3"
 rustls = { version = "0.23", default-features = false, features = [
@@ -20,7 +28,7 @@ rustls = { version = "0.23", default-features = false, features = [
 ] }
 stable-eyre = "0.2"
 thiserror = "2.0"
-tokio = { version = "1", features = ["full"] }
+
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 wormhole-core = { path = "crates/wormhole-core" }

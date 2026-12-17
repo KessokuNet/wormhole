@@ -54,7 +54,7 @@ enum Command {
     },
 }
 
-#[tokio::main]
+#[compio::main]
 async fn main() -> Result<()> {
     stable_eyre::install()?;
     init_tracing();

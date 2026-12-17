@@ -4,8 +4,8 @@ use std::fmt;
 use std::net::IpAddr;
 use std::str::FromStr;
 
+use compio_quic::Endpoint;
 use enum_dispatch::enum_dispatch;
-use quinn::Endpoint;
 use thiserror::Error;
 
 use crate::crypto::TokenConfig;
@@ -136,11 +136,13 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[compio::test]
     #[should_panic(expected = "not implemented")]
     async fn xdp_backend_forwards_to_unimplemented() {
         let backend = ForwardingBackend::new(BackendKind::XdpEbpf);
-        let endpoint = crate::quic::client_endpoint("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let endpoint = crate::quic::client_endpoint("127.0.0.1:0".parse().unwrap(), None)
+            .await
+            .unwrap();
         backend.run_server(endpoint, None, None).await.unwrap();
     }
 }

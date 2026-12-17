@@ -29,7 +29,8 @@
 
 use std::io;
 
-use tokio::io::{AsyncRead, AsyncReadExt};
+use compio::BufResult;
+use compio::io::{AsyncRead, AsyncReadExt};
 
 /// Length of the datagram header (`$rule_id` and `$flow_id`, 4 bytes each).
 pub const DATAGRAM_HEADER_LEN: usize = 8;
@@ -111,9 +112,9 @@ pub fn parse_bind_result(line: &str) -> Option<(usize, Result<(), String>)> {
 /// stream, which callers treat as the end of a line-framed sequence.
 pub async fn read_line<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<String> {
     let mut line = Vec::new();
-    let mut byte = [0u8; 1];
     loop {
-        if reader.read_exact(&mut byte).await.is_err() {
+        let BufResult(res, byte) = reader.read_exact([0u8; 1]).await;
+        if res.is_err() {
             break;
         }
         if byte[0] == b'\n' {

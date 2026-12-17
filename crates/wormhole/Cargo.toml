@@ -6,7 +6,8 @@ edition = "2024"
 [dependencies]
 clap.workspace = true
 stable-eyre.workspace = true
-tokio.workspace = true
+compio.workspace = true
+futures-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 wormhole-core.workspace = true

@@ -10,17 +10,18 @@
 //! on both sides.
 
 use std::collections::HashMap;
-use std::io::IoSlice;
 use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::{Bytes, BytesMut};
-use quinn::{Connection, Endpoint, RecvStream, SendStream};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::tcp::OwnedWriteHalf;
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use compio::BufResult;
+use compio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use compio::net::{TcpListener, TcpStream, ToSocketAddrsAsync, UdpSocket};
+use compio::runtime::{JoinHandle, spawn};
+use compio_quic::{Connection, Endpoint, RecvStream, SendStream, VarInt};
+use futures_util::try_join;
 use tracing::{debug, info, trace, warn};
 
 use super::ForwardingBackendTrait;
@@ -39,7 +40,7 @@ use crate::quic;
 const COPY_BUF: usize = 256 * 1024;
 
 /// Maximum number of QUIC stream chunks batched into one vectored TCP
-/// write. Quinn yields receive-buffer-sized chunks, so batching keeps
+/// write. The QUIC stack yields receive-buffer-sized chunks, so batching keeps
 /// syscall counts low without copying them into a staging buffer.
 const QUIC_READ_CHUNKS: usize = 256;
 
@@ -72,7 +73,8 @@ async fn forward_tcp(
             if buf.capacity() == 0 {
                 buf = BytesMut::with_capacity(COPY_BUF);
             }
-            let n = tcp_read.read_buf(&mut buf).await?;
+            let BufResult(res, mut returned) = tcp_read.read(buf).await;
+            let n = res?;
             if n == 0 {
                 break;
             }
@@ -82,9 +84,11 @@ async fn forward_tcp(
                 len = n,
                 "forwarding TCP chunk"
             );
-            send.write_chunk(buf.split().freeze())
+            let chunk = returned.split().freeze();
+            send.write_all_chunks(&mut [chunk])
                 .await
                 .map_err(std::io::Error::other)?;
+            buf = returned;
         }
         let _ = send.finish();
         Ok::<(), std::io::Error>(())
@@ -105,7 +109,9 @@ async fn forward_tcp(
                 len,
                 "forwarding TCP chunk"
             );
-            write_all_vectored(&mut tcp_write, &mut chunks[..n]).await?;
+            let batch = chunks[..n].to_vec();
+            let BufResult(res, _) = tcp_write.write_vectored_all(batch).await;
+            res?;
             for chunk in &mut chunks[..n] {
                 chunk.clear();
             }
@@ -114,51 +120,7 @@ async fn forward_tcp(
         Ok::<(), std::io::Error>(())
     };
 
-    tokio::try_join!(to_quic, from_quic).map(|_| ())
-}
-
-/// Write every chunk, keeping one vectored write per batch until all
-/// chunks are consumed.
-async fn write_all_vectored(
-    writer: &mut OwnedWriteHalf,
-    chunks: &mut [Bytes],
-) -> std::io::Result<()> {
-    let mut chunk_index = 0;
-    let mut offset = 0;
-    while chunk_index < chunks.len() {
-        if chunks[chunk_index].is_empty() {
-            chunk_index += 1;
-            continue;
-        }
-        let slices: Vec<IoSlice<'_>> = chunks[chunk_index..]
-            .iter()
-            .enumerate()
-            .map(|(index, chunk)| {
-                let start = if index == 0 { offset } else { 0 };
-                IoSlice::new(&chunk[start..])
-            })
-            .collect();
-        let written = writer.write_vectored(&slices).await?;
-        if written == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::WriteZero,
-                "failed to write forwarded bytes",
-            ));
-        }
-        let mut remaining = written;
-        while remaining > 0 {
-            let available = chunks[chunk_index].len() - offset;
-            if remaining < available {
-                offset += remaining;
-                remaining = 0;
-            } else {
-                remaining -= available;
-                chunk_index += 1;
-                offset = 0;
-            }
-        }
-    }
-    Ok(())
+    try_join!(to_quic, from_quic).map(|_| ())
 }
 
 /// Forwarding over the QUIC transport in userspace.
@@ -176,7 +138,7 @@ impl ForwardingBackendTrait for QuicUserspaceBackend {
         auth: Option<TokenConfig>,
         default_listen_ip: Option<IpAddr>,
     ) -> Result<()> {
-        while let Some(incoming) = endpoint.accept().await {
+        while let Some(incoming) = endpoint.wait_incoming().await {
             let connection = match incoming.await {
                 Ok(connection) => connection,
                 Err(error) => {
@@ -185,13 +147,14 @@ impl ForwardingBackendTrait for QuicUserspaceBackend {
                 }
             };
             let auth = auth.clone();
-            tokio::spawn(async move {
+            spawn(async move {
                 if let Err(error) =
                     handle_server_connection(connection, auth, default_listen_ip).await
                 {
                     debug!(%error, "relay connection ended");
                 }
-            });
+            })
+            .detach();
         }
         Ok(())
     }
@@ -217,14 +180,14 @@ impl ForwardingBackendTrait for QuicUserspaceBackend {
                     failures = 0;
                     let delay = reconnect_backoff(failures);
                     info!(?delay, "relay connection closed, reconnecting");
-                    tokio::time::sleep(delay).await;
+                    compio::time::sleep(delay).await;
                 }
                 Err(error @ Error::Unauthorized(_)) => return Err(error),
                 Err(error) => {
                     let delay = reconnect_backoff(failures);
                     failures = failures.saturating_add(1);
                     warn!(%error, ?delay, "relay connection failed, will retry");
-                    tokio::time::sleep(delay).await;
+                    compio::time::sleep(delay).await;
                 }
             }
         }
@@ -242,12 +205,12 @@ async fn connect_once(
     rules: &[Publish],
 ) -> Result<()> {
     let (addr, server_name) = quic::resolve_relay_addr(relay_addr).await?;
-    let connection = endpoint.connect(addr, &server_name)?.await?;
+    let connection = endpoint.connect(addr, &server_name, None)?.await?;
     info!(relay = %addr, "connected to relay server");
 
     let accepted = exchange_publish_rules(&connection, rules, token).await?;
     if !rules.is_empty() && accepted == 0 {
-        connection.close(quinn::VarInt::from_u32(1), b"all publish rules rejected");
+        connection.close(VarInt::from_u32(1), b"all publish rules rejected");
         return Err(Error::Protocol(
             "relay server rejected every publish rule".to_owned(),
         ));
@@ -255,14 +218,12 @@ async fn connect_once(
 
     let rules = Arc::new(rules.to_vec());
     let tasks = vec![
-        tokio::spawn(run_client_streams(connection.clone(), Arc::clone(&rules))),
-        tokio::spawn(run_client_datagrams(connection.clone(), Arc::clone(&rules))),
+        spawn(run_client_streams(connection.clone(), Arc::clone(&rules))),
+        spawn(run_client_datagrams(connection.clone(), Arc::clone(&rules))),
     ];
 
     connection.closed().await;
-    for task in &tasks {
-        task.abort();
-    }
+    drop(tasks);
     Ok(())
 }
 
@@ -286,17 +247,15 @@ async fn exchange_publish_rules(
     rules: &[Publish],
     token: Option<&str>,
 ) -> Result<usize> {
-    let (mut send, mut recv) = connection.open_bi().await?;
+    let (mut send, mut recv) = connection.open_bi_wait().await?;
 
     let auth_line = format!("{}\n", encode_auth_line(token));
-    send.write_all(auth_line.as_bytes())
-        .await
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::BrokenPipe, error))?;
+    let BufResult(res, _) = send.write_all(auth_line.into_bytes()).await;
+    res?;
     for rule in rules {
         let line = format!("{rule}\n");
-        send.write_all(line.as_bytes())
-            .await
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::BrokenPipe, error))?;
+        let BufResult(res, _) = send.write_all(line.into_bytes()).await;
+        res?;
     }
     send.flush().await?;
     send.finish()
@@ -310,7 +269,7 @@ async fn exchange_publish_rules(
             // line; the close reason is the same signal.
             let unauthorized = matches!(
                 connection.close_reason(),
-                Some(quinn::ConnectionError::ApplicationClosed(close))
+                Some(compio_quic::ConnectionError::ApplicationClosed(close))
                     if &close.reason[..] == b"unauthorized"
             );
             if unauthorized {
@@ -344,7 +303,7 @@ async fn run_client_streams(connection: Connection, rules: Arc<Vec<Publish>>) {
             Err(_) => break,
         };
         let rules = Arc::clone(&rules);
-        tokio::spawn(async move {
+        spawn(async move {
             let header = match read_line(&mut recv).await {
                 Ok(line) => line,
                 Err(error) => {
@@ -380,7 +339,8 @@ async fn run_client_streams(connection: Connection, rules: Arc<Vec<Publish>>) {
             if let Err(error) = forward_tcp(rule_id, target, send, recv).await {
                 debug!(rule_id, %error, "forwarded TCP stream ended");
             }
-        });
+        })
+        .detach();
     }
 }
 
@@ -397,7 +357,7 @@ async fn run_client_datagrams(connection: Connection, rules: Arc<Vec<Publish>>) 
     let flows: Arc<Mutex<HashMap<u32, ClientFlow>>> = Arc::new(Mutex::new(HashMap::new()));
 
     loop {
-        let data = match connection.read_datagram().await {
+        let data = match connection.recv_datagram().await {
             Ok(data) => data,
             Err(_) => break,
         };
@@ -463,7 +423,8 @@ async fn run_client_datagrams(connection: Connection, rules: Arc<Vec<Publish>>) 
             }
         };
 
-        if let Err(error) = socket.send(payload).await {
+        let BufResult(res, _) = socket.send(Bytes::copy_from_slice(payload)).await;
+        if let Err(error) = res {
             warn!(rule_id, flow_id, %error, "failed to forward UDP datagram to local service");
         }
     }
@@ -478,8 +439,7 @@ fn spawn_client_udp_replies(
     flow_id: u32,
     socket: Arc<UdpSocket>,
 ) {
-    tokio::spawn(async move {
-        let mut buf = vec![0u8; 65535];
+    spawn(async move {
         loop {
             let remaining = {
                 let flows = flows.lock().expect("client flow lock poisoned");
@@ -494,8 +454,8 @@ fn spawn_client_udp_replies(
                 remove_client_flow(&flows, flow_id, &socket);
                 break;
             }
-            match tokio::time::timeout(remaining, socket.recv(&mut buf)).await {
-                Ok(Ok(n)) => {
+            match compio::time::timeout(remaining, socket.recv(Vec::with_capacity(65535))).await {
+                Ok(BufResult(Ok(n), buf)) => {
                     {
                         let mut flows = flows.lock().expect("client flow lock poisoned");
                         if let Some(flow) = flows.get_mut(&flow_id) {
@@ -518,7 +478,7 @@ fn spawn_client_udp_replies(
                         break;
                     }
                 }
-                Ok(Err(error)) => {
+                Ok(BufResult(Err(error), _)) => {
                     debug!(rule_id, flow_id, %error, "UDP target socket read failed");
                     break;
                 }
@@ -529,7 +489,8 @@ fn spawn_client_udp_replies(
                 }
             }
         }
-    });
+    })
+    .detach();
 }
 
 fn remove_client_flow(
@@ -552,15 +513,13 @@ fn prune_client_flows(flows: &Arc<Mutex<HashMap<u32, ClientFlow>>>) {
 }
 
 async fn connect_udp_target(rule: &Publish) -> std::io::Result<UdpSocket> {
-    let target = tokio::net::lookup_host(rule.target())
-        .await?
-        .next()
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("no address found for target `{}`", rule.target_host),
-            )
-        })?;
+    let mut addrs = rule.target().to_socket_addrs_async().await?;
+    let target = addrs.next().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("no address found for target `{}`", rule.target_host),
+        )
+    })?;
     let bind: SocketAddr = if target.is_ipv6() {
         "[::]:0".parse().unwrap()
     } else {
@@ -660,8 +619,8 @@ async fn handle_server_connection(
                 // Give the client a moment to read the line above:
                 // closing immediately can discard stream data it has
                 // not read yet.
-                let _ = tokio::time::timeout(Duration::from_secs(2), connection.closed()).await;
-                connection.close(quinn::VarInt::from_u32(2), b"unauthorized");
+                let _ = compio::time::timeout(Duration::from_secs(2), connection.closed()).await;
+                connection.close(VarInt::from_u32(2), b"unauthorized");
                 return Ok(());
             }
         }
@@ -722,11 +681,8 @@ async fn handle_server_connection(
                 .map(|_| ())
                 .map_err(|message| message.clone()),
         );
-        if send
-            .write_all(format!("{line}\n").as_bytes())
-            .await
-            .is_err()
-        {
+        let BufResult(res, _) = send.write_all(format!("{line}\n").into_bytes()).await;
+        if res.is_err() {
             break;
         }
     }
@@ -767,7 +723,7 @@ async fn handle_server_connection(
     }
 
     if !udp_sockets.is_empty() {
-        tasks.push(tokio::spawn(run_server_datagrams(
+        tasks.push(spawn(run_server_datagrams(
             connection.clone(),
             Arc::clone(&udp_state),
             Arc::new(udp_sockets),
@@ -775,9 +731,7 @@ async fn handle_server_connection(
     }
 
     connection.closed().await;
-    for task in &tasks {
-        task.abort();
-    }
+    drop(tasks);
     info!(remote = %remote, subject = %subject_label, adverts = ?adverts, "client disconnected, listeners released");
     Ok(())
 }
@@ -813,14 +767,14 @@ impl BoundRule {
         rule_id: u32,
         udp_state: Arc<Mutex<ServerUdpState>>,
         udp_sockets: &mut HashMap<u32, Arc<UdpSocket>>,
-    ) -> tokio::task::JoinHandle<()> {
+    ) -> JoinHandle<()> {
         match self {
             BoundRule::Tcp(listener) => {
-                tokio::spawn(run_server_tcp_accepts(connection, rule_id, listener))
+                spawn(run_server_tcp_accepts(connection, rule_id, listener))
             }
             BoundRule::Udp(socket) => {
                 udp_sockets.insert(rule_id, Arc::clone(&socket));
-                tokio::spawn(run_server_udp_socket(
+                spawn(run_server_udp_socket(
                     connection, udp_state, rule_id, socket,
                 ))
             }
@@ -877,26 +831,24 @@ async fn run_server_tcp_accepts(connection: Connection, rule_id: u32, listener: 
         // Clone the connection handle for the spawned task so it can open a
         let connection = connection.clone();
         // Spawn a task to handle the TCP connection and forward it over QUIC.
-        tokio::spawn(async move {
-            let (mut send, recv) = match connection.open_bi().await {
+        spawn(async move {
+            let (mut send, recv) = match connection.open_bi_wait().await {
                 Ok(streams) => streams,
                 Err(error) => {
                     debug!(rule_id, %error, "failed to open forwarded stream");
                     return;
                 }
             };
-            if send
-                .write_all(format!("{rule_id}\n").as_bytes())
-                .await
-                .is_err()
-            {
+            let BufResult(res, _) = send.write_all(format!("{rule_id}\n").into_bytes()).await;
+            if res.is_err() {
                 return;
             }
             let _ = send.flush().await;
             if let Err(error) = forward_tcp(rule_id, tcp, send, recv).await {
                 debug!(rule_id, %error, "forwarded TCP connection ended");
             }
-        });
+        })
+        .detach();
     }
 }
 
@@ -908,17 +860,21 @@ async fn run_server_udp_socket(
     rule_id: u32,
     socket: Arc<UdpSocket>,
 ) {
-    let mut buf = vec![0u8; 65535];
     loop {
-        match tokio::time::timeout(Duration::from_secs(5), socket.recv_from(&mut buf)).await {
+        match compio::time::timeout(
+            Duration::from_secs(5),
+            socket.recv_from(Vec::with_capacity(65535)),
+        )
+        .await
+        {
             Err(_) => {
                 state.lock().expect("server flow lock poisoned").prune();
             }
-            Ok(Err(error)) => {
+            Ok(BufResult(Err(error), _)) => {
                 warn!(rule_id, %error, "UDP receive failed");
                 break;
             }
-            Ok(Ok((n, source))) => {
+            Ok(BufResult(Ok((n, source)), buf)) => {
                 let flow_id = {
                     let mut state = state.lock().expect("server flow lock poisoned");
                     state.flow_for(rule_id, source)
@@ -945,7 +901,7 @@ async fn run_server_datagrams(
     sockets: Arc<HashMap<u32, Arc<UdpSocket>>>,
 ) {
     loop {
-        let data = match connection.read_datagram().await {
+        let data = match connection.recv_datagram().await {
             Ok(data) => data,
             Err(_) => break,
         };
@@ -969,7 +925,10 @@ async fn run_server_datagrams(
             continue;
         };
         trace!(rule_id, flow_id, %source, len = payload.len(), "delivering datagram to source");
-        if let Err(error) = socket.send_to(payload, source).await {
+        let BufResult(res, _) = socket
+            .send_to(Bytes::copy_from_slice(payload), source)
+            .await;
+        if let Err(error) = res {
             debug!(rule_id, %source, %error, "failed to deliver UDP reply");
         }
     }
@@ -985,8 +944,8 @@ fn max_datagram_size(connection: &Connection) -> usize {
 mod tests {
     use super::*;
     use crate::quic;
+    use compio::io::AsyncReadExt;
     use std::net::IpAddr;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn publish(listen_port: u16, target_port: u16, protocol: Protocol) -> Publish {
         Publish {
@@ -1018,39 +977,43 @@ mod tests {
     async fn spawn_tcp_echo() -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
+        spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
-                tokio::spawn(async move {
-                    let mut buf = vec![0u8; 4096];
+                spawn(async move {
                     loop {
-                        match socket.read(&mut buf).await {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => {
-                                if socket.write_all(&buf[..n]).await.is_err() {
+                        match socket.read(Vec::with_capacity(4096)).await {
+                            BufResult(Ok(0), _) | BufResult(Err(_), _) => break,
+                            BufResult(Ok(_), buf) => {
+                                let BufResult(res, _) = socket.write_all(buf).await;
+                                if res.is_err() {
                                     break;
                                 }
                             }
                         }
                     }
-                });
+                })
+                .detach();
             }
-        });
+        })
+        .detach();
         port
     }
 
     async fn spawn_udp_echo() -> u16 {
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let port = socket.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            let mut buf = vec![0u8; 65535];
-            while let Ok((n, source)) = socket.recv_from(&mut buf).await {
-                let _ = socket.send_to(&buf[..n], source).await;
+        spawn(async move {
+            loop {
+                let BufResult(res, buf) = socket.recv_from(Vec::with_capacity(65535)).await;
+                let Ok((_, source)) = res else { break };
+                let _ = socket.send_to(buf, source).await;
             }
-        });
+        })
+        .detach();
         port
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn forwards_tcp_and_udp() {
         let identity = crate::crypto::generate_self_signed().unwrap();
 
@@ -1059,10 +1022,11 @@ mod tests {
         let tcp_target = spawn_tcp_echo().await;
         let udp_target = spawn_udp_echo().await;
 
-        let server_endpoint =
-            quic::server_endpoint("127.0.0.1:0".parse().unwrap(), &identity).unwrap();
+        let server_endpoint = quic::server_endpoint("127.0.0.1:0".parse().unwrap(), &identity)
+            .await
+            .unwrap();
         let transport_addr = server_endpoint.local_addr().unwrap();
-        let server_task = tokio::spawn(
+        let server_task = spawn(
             crate::backends::ForwardingBackend::QuicUserspace(QuicUserspaceBackend).run_server(
                 server_endpoint,
                 None,
@@ -1070,9 +1034,11 @@ mod tests {
             ),
         );
 
-        let client_endpoint = quic::client_endpoint("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let client_endpoint = quic::client_endpoint("127.0.0.1:0".parse().unwrap(), None)
+            .await
+            .unwrap();
         let relay_addr = transport_addr.to_string();
-        let client_task = tokio::spawn(
+        let client_task = spawn(
             crate::backends::ForwardingBackend::QuicUserspace(QuicUserspaceBackend).run_client(
                 client_endpoint,
                 relay_addr,
@@ -1091,15 +1057,15 @@ mod tests {
         for _ in 0..50 {
             if let Ok(mut stream) = TcpStream::connect(tcp_addr).await {
                 let _ = stream.write_all(b"ping-tcp").await;
-                let mut buf = vec![0u8; 8];
                 let read =
-                    tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut buf)).await;
-                if let Ok(Ok(_)) = read {
+                    compio::time::timeout(Duration::from_secs(2), stream.read_exact(vec![0u8; 8]))
+                        .await;
+                if let Ok(BufResult(Ok(()), buf)) = read {
                     echoed = buf;
                     break;
                 }
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            compio::time::sleep(Duration::from_millis(100)).await;
         }
         assert_eq!(&echoed, b"ping-tcp");
 
@@ -1108,10 +1074,15 @@ mod tests {
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut echoed = Vec::new();
         for _ in 0..50 {
-            client.send_to(b"ping-udp", udp_addr).await.unwrap();
-            let mut buf = vec![0u8; 64];
-            match tokio::time::timeout(Duration::from_millis(200), client.recv(&mut buf)).await {
-                Ok(Ok(n)) => {
+            let BufResult(res, _) = client.send_to(b"ping-udp", udp_addr).await;
+            res.unwrap();
+            match compio::time::timeout(
+                Duration::from_millis(200),
+                client.recv(Vec::with_capacity(64)),
+            )
+            .await
+            {
+                Ok(BufResult(Ok(n), buf)) => {
                     echoed = buf[..n].to_vec();
                     break;
                 }
@@ -1120,11 +1091,11 @@ mod tests {
         }
         assert_eq!(&echoed, b"ping-udp");
 
-        client_task.abort();
-        server_task.abort();
+        let _ = client_task.cancel().await;
+        let _ = server_task.cancel().await;
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn token_auth_binds_only_authorized_rules() {
         let identity = crate::crypto::generate_self_signed().unwrap();
 
@@ -1166,10 +1137,11 @@ mod tests {
             "wormhole-relay".to_owned(),
         );
 
-        let server_endpoint =
-            quic::server_endpoint("127.0.0.1:0".parse().unwrap(), &identity).unwrap();
+        let server_endpoint = quic::server_endpoint("127.0.0.1:0".parse().unwrap(), &identity)
+            .await
+            .unwrap();
         let transport_addr = server_endpoint.local_addr().unwrap();
-        let server_task = tokio::spawn(
+        let server_task = spawn(
             crate::backends::ForwardingBackend::QuicUserspace(QuicUserspaceBackend).run_server(
                 server_endpoint,
                 Some(auth),
@@ -1177,8 +1149,10 @@ mod tests {
             ),
         );
 
-        let client_endpoint = quic::client_endpoint("127.0.0.1:0".parse().unwrap(), None).unwrap();
-        let client_task = tokio::spawn(
+        let client_endpoint = quic::client_endpoint("127.0.0.1:0".parse().unwrap(), None)
+            .await
+            .unwrap();
+        let client_task = spawn(
             crate::backends::ForwardingBackend::QuicUserspace(QuicUserspaceBackend).run_client(
                 client_endpoint,
                 transport_addr.to_string(),
@@ -1193,31 +1167,35 @@ mod tests {
         for _ in 0..50 {
             if let Ok(mut stream) = TcpStream::connect(tcp_addr).await {
                 let _ = stream.write_all(b"ping-tcp").await;
-                let mut buf = vec![0u8; 8];
                 let read =
-                    tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut buf)).await;
-                if let Ok(Ok(_)) = read {
+                    compio::time::timeout(Duration::from_secs(2), stream.read_exact(vec![0u8; 8]))
+                        .await;
+                if let Ok(BufResult(Ok(()), buf)) = read {
                     echoed = buf;
                     break;
                 }
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            compio::time::sleep(Duration::from_millis(100)).await;
         }
         assert_eq!(&echoed, b"ping-tcp");
 
         // The unauthorized UDP rule was never bound: no reply comes back.
         let udp_addr: SocketAddr = format!("127.0.0.1:{udp_listen}").parse().unwrap();
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        client.send_to(b"ping-udp", udp_addr).await.unwrap();
-        let mut buf = vec![0u8; 64];
-        let reply = tokio::time::timeout(Duration::from_millis(500), client.recv(&mut buf)).await;
+        let BufResult(res, _) = client.send_to(b"ping-udp", udp_addr).await;
+        res.unwrap();
+        let reply = compio::time::timeout(
+            Duration::from_millis(500),
+            client.recv(Vec::with_capacity(64)),
+        )
+        .await;
         assert!(
-            !matches!(reply, Ok(Ok(_))),
+            !matches!(reply, Ok(BufResult(Ok(_), _))),
             "unauthorized UDP rule must not forward"
         );
 
-        client_task.abort();
-        server_task.abort();
+        let _ = client_task.cancel().await;
+        let _ = server_task.cancel().await;
     }
 
     #[test]
@@ -1238,7 +1216,7 @@ mod tests {
         assert!(reconnect_backoff(u32::MAX) >= Duration::from_secs(30));
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn server_default_listen_ip_replaces_wildcard() {
         let identity = crate::crypto::generate_self_signed().unwrap();
 
@@ -1247,10 +1225,11 @@ mod tests {
         let mut rule = publish(tcp_listen, tcp_target, Protocol::Tcp);
         rule.listen.set_ip(IpAddr::from([0, 0, 0, 0]));
 
-        let server_endpoint =
-            quic::server_endpoint("127.0.0.1:0".parse().unwrap(), &identity).unwrap();
+        let server_endpoint = quic::server_endpoint("127.0.0.1:0".parse().unwrap(), &identity)
+            .await
+            .unwrap();
         let transport_addr = server_endpoint.local_addr().unwrap();
-        let server_task = tokio::spawn(
+        let server_task = spawn(
             crate::backends::ForwardingBackend::QuicUserspace(QuicUserspaceBackend).run_server(
                 server_endpoint,
                 None,
@@ -1258,8 +1237,10 @@ mod tests {
             ),
         );
 
-        let client_endpoint = quic::client_endpoint("127.0.0.1:0".parse().unwrap(), None).unwrap();
-        let client_task = tokio::spawn(
+        let client_endpoint = quic::client_endpoint("127.0.0.1:0".parse().unwrap(), None)
+            .await
+            .unwrap();
+        let client_task = spawn(
             crate::backends::ForwardingBackend::QuicUserspace(QuicUserspaceBackend).run_client(
                 client_endpoint,
                 transport_addr.to_string(),
@@ -1274,15 +1255,15 @@ mod tests {
         for _ in 0..50 {
             if let Ok(mut stream) = TcpStream::connect(loopback).await {
                 let _ = stream.write_all(b"ping-tcp").await;
-                let mut buf = vec![0u8; 8];
                 let read =
-                    tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut buf)).await;
-                if let Ok(Ok(_)) = read {
+                    compio::time::timeout(Duration::from_secs(2), stream.read_exact(vec![0u8; 8]))
+                        .await;
+                if let Ok(BufResult(Ok(()), buf)) = read {
                     echoed = buf;
                     break;
                 }
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            compio::time::sleep(Duration::from_millis(100)).await;
         }
         assert_eq!(&echoed, b"ping-tcp");
 
@@ -1290,14 +1271,14 @@ mod tests {
         // bind would have accepted.
         let other_loopback: SocketAddr = format!("127.0.0.2:{tcp_listen}").parse().unwrap();
         let attempt =
-            tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(other_loopback)).await;
+            compio::time::timeout(Duration::from_secs(2), TcpStream::connect(other_loopback)).await;
         assert!(
             !matches!(attempt, Ok(Ok(_))),
             "wildcard rule must bind only the default listen IP"
         );
 
-        client_task.abort();
-        server_task.abort();
+        let _ = client_task.cancel().await;
+        let _ = server_task.cancel().await;
     }
 
     #[test]

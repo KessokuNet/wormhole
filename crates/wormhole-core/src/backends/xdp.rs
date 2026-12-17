@@ -2,7 +2,7 @@
 
 use std::net::IpAddr;
 
-use quinn::Endpoint;
+use compio_quic::Endpoint;
 
 use super::ForwardingBackendTrait;
 use crate::crypto::TokenConfig;

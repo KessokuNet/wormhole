@@ -11,7 +11,7 @@ pub enum Error {
     Tls(#[from] rustls::Error),
 
     #[error("failed to build QUIC configuration")]
-    QuicConfig(#[from] quinn::crypto::rustls::NoInitialCipherSuite),
+    QuicConfig(#[from] compio_quic::crypto::rustls::NoInitialCipherSuite),
 
     #[error(transparent)]
     Publish(#[from] crate::publish::PublishError),
@@ -27,10 +27,10 @@ pub enum Error {
     Io(#[from] std::io::Error),
 
     #[error("failed to connect to relay server")]
-    Connect(#[from] quinn::ConnectError),
+    Connect(#[from] compio_quic::ConnectError),
 
     #[error("QUIC connection error: {0}")]
-    Connection(#[from] quinn::ConnectionError),
+    Connection(#[from] compio_quic::ConnectionError),
 
     #[error("invalid tunnel protocol data: {0}")]
     Protocol(String),

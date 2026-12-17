@@ -31,6 +31,28 @@ services:
         env_file:
             - path: wormhole.env
               required: false
+        # Authenticated variant: put the server certificate and key
+        # plus token.pub in ./secrets on the host, uncomment the
+        # secrets list (mounted at /run/secrets/<name>), and set
+        # WORMHOLE_TLS_CERT/WORMHOLE_TLS_KEY/WORMHOLE_TOKEN_KEY in
+        # wormhole.env to those /run/secrets/... paths.
+        # The uid/gid/mode settings apply to Docker's tmpfs secret
+        # mounts. Podman instead bind-mounts the host files, where
+        # host permissions (and SELinux labels) govern access; see
+        # the secrets note at the bottom of this file.
+        # secrets:
+        #     - source: wormhole_crt
+        #       uid: "65534"
+        #       gid: "65534"
+        #       mode: 0444
+        #     - source: wormhole_key
+        #       uid: "65534"
+        #       gid: "65534"
+        #       mode: 0440
+        #     - source: token_pub
+        #       uid: "65534"
+        #       gid: "65534"
+        #       mode: 0444
         command: ["server"]
         ports:
             # QUIC transport
@@ -56,6 +78,15 @@ services:
         env_file:
             - path: wormhole.env
               required: false
+        # Authenticated variant: put the CA certificate in
+        # ./secrets on the host and uncomment this secrets list.
+        # Also remove the WORMHOLE_INSECURE_SKIP_VERIFY line above
+        # and set WORMHOLE_TLS_CA=/run/secrets/ca_crt in wormhole.env.
+        # secrets:
+        #     - source: ca_crt
+        #       uid: "65534"
+        #       gid: "65534"
+        #       mode: 0444
         command:
             - client
             - -p
@@ -63,3 +94,19 @@ services:
         depends_on:
             - relay
             - whoami
+
+# Authenticated variant: secret sources on the host. Only needed
+# when a service uncomments its secrets list above; the CA cert and
+# token.pub are public files, the server key is the sensitive one.
+# On Podman (which bind-mounts these files instead of a tmpfs),
+# make sure the host files are readable by the container user and,
+# on SELinux hosts, relabeled: chcon -t container_file_t secrets/*.
+secrets:
+    wormhole_crt:
+        file: ./secrets/wormhole.crt
+    wormhole_key:
+        file: ./secrets/wormhole.key
+    token_pub:
+        file: ./secrets/token.pub
+    ca_crt:
+        file: ./secrets/ca.crt

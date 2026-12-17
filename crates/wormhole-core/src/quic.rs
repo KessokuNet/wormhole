@@ -8,7 +8,7 @@ use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{ClientConfig, Endpoint, ServerConfig, TransportConfig};
 use rustls::pki_types::CertificateDer;
 
-use crate::crypto::{crypto_provider, CertKeyPair, SkipServerCertVerifier};
+use crate::crypto::{CertKeyPair, SkipServerCertVerifier, crypto_provider};
 use crate::error::{Error, Result};
 
 /// ALPN protocol identifier for wormhole connections.

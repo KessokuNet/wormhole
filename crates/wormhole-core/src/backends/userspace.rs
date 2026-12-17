@@ -22,6 +22,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tracing::{debug, info, trace, warn};
 
+use super::ForwardingBackendTrait;
 use crate::crypto::{TokenConfig, verify_token};
 use crate::error::{Error, Result};
 use crate::protocol::{
@@ -39,16 +40,123 @@ const FLOW_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// relying on discovery having completed.
 const FALLBACK_MAX_DATAGRAM: usize = 1200;
 
+/// `AsyncRead`/`AsyncWrite` wrapper that traces each chunk read at
+/// `trace` level, for use with `tokio::io::copy_bidirectional`.
+///
+/// Only reads are traced: each chunk is logged once where it is read
+/// from its source, instead of again where it is written onwards.
+/// Chunks are application read segments, not wire packets; QUIC
+/// packetization stays inside quinn.
+struct TracedStream<T> {
+    inner: T,
+    rule_id: u32,
+    direction: &'static str,
+}
+
+impl<T> TracedStream<T> {
+    fn new(inner: T, rule_id: u32, direction: &'static str) -> Self {
+        Self {
+            inner,
+            rule_id,
+            direction,
+        }
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for TracedStream<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let filled_before = buf.filled().len();
+        match Pin::new(&mut self.inner).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) => {
+                let len = buf.filled().len() - filled_before;
+                if len > 0 {
+                    trace!(
+                        rule_id = self.rule_id,
+                        direction = self.direction,
+                        len,
+                        "forwarding TCP chunk"
+                    );
+                }
+                Poll::Ready(Ok(()))
+            }
+            other => other,
+        }
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for TracedStream<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        <T as AsyncWrite>::poll_write(Pin::new(&mut self.inner), cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        <T as AsyncWrite>::poll_flush(Pin::new(&mut self.inner), cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        <T as AsyncWrite>::poll_shutdown(Pin::new(&mut self.inner), cx)
+    }
+}
+
+/// A bidirectional QUIC stream as one `AsyncRead + AsyncWrite` value,
+/// for use with `tokio::io::copy_bidirectional`.
+struct BiStream {
+    send: SendStream,
+    recv: RecvStream,
+}
+
+impl BiStream {
+    fn new(send: SendStream, recv: RecvStream) -> Self {
+        Self { send, recv }
+    }
+}
+
+impl AsyncRead for BiStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.recv).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for BiStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        <SendStream as AsyncWrite>::poll_write(Pin::new(&mut self.send), cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.send).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.send).poll_shutdown(cx)
+    }
+}
+
 /// Forwarding over the QUIC transport in userspace.
 #[derive(Debug, Clone, Copy)]
 pub struct QuicUserspaceBackend;
 
-impl QuicUserspaceBackend {
+impl ForwardingBackendTrait for QuicUserspaceBackend {
     /// Run the relay server: accept client connections until the
     /// endpoint closes. Each connection owns the listeners it publishes.
     /// With `auth`, a client must present a valid token before any rule
     /// is bound, and only rules the token authorizes are accepted.
-    pub async fn run_server(endpoint: Endpoint, auth: Option<TokenConfig>) -> Result<()> {
+    async fn run_server(self, endpoint: Endpoint, auth: Option<TokenConfig>) -> Result<()> {
         while let Some(incoming) = endpoint.accept().await {
             let connection = match incoming.await {
                 Ok(connection) => connection,
@@ -74,7 +182,8 @@ impl QuicUserspaceBackend {
     /// A rejected token is fatal and returns an error instead of
     /// retrying. Cancelling this future (the CLI does so on Ctrl-C)
     /// stops the client.
-    pub async fn run_client(
+    async fn run_client(
+        self,
         endpoint: Endpoint,
         relay_addr: String,
         token: Option<String>,
@@ -237,14 +346,15 @@ async fn run_client_streams(connection: Connection, rules: Arc<Vec<Publish>>) {
                 warn!(rule_id, "stream opened for a UDP rule");
                 return;
             }
-            let mut target = match TcpStream::connect(rule.target()).await {
+            let target = match TcpStream::connect(rule.target()).await {
                 Ok(target) => target,
                 Err(error) => {
                     warn!(rule = %rule, %error, "failed to dial local service");
                     return;
                 }
             };
-            let mut stream = BiStream::new(send, recv);
+            let mut stream = TracedStream::new(BiStream::new(send, recv), rule_id, "to_target");
+            let mut target = TracedStream::new(target, rule_id, "from_target");
             if let Err(error) = tokio::io::copy_bidirectional(&mut stream, &mut target).await {
                 debug!(rule_id, %error, "forwarded TCP stream ended");
             }
@@ -586,34 +696,24 @@ async fn handle_server_connection(connection: Connection, auth: Option<TokenConf
     // to bind) so logs can show what each client advertised and what
     // was released when it disconnected.
     let mut adverts: Vec<String> = Vec::new();
-    for (index, result) in bound.iter().enumerate() {
+    for (index, result) in bound.into_iter().enumerate() {
         let rule_id = index as u32;
         let advert = match &rules[index] {
             Ok(rule) => rule.to_string(),
             Err(_) => String::new(),
         };
         match result {
-            Ok(BoundRule::Tcp(listener)) => {
-                let listener = Arc::clone(listener);
-                let local = listener.local_addr().unwrap();
-                tasks.push(tokio::spawn(run_server_tcp_accepts(
+            Ok(bound_rule) => {
+                let listen = bound_rule.local_addr();
+                let protocol = bound_rule.protocol();
+                tasks.push(bound_rule.spawn(
                     connection.clone(),
                     rule_id,
-                    listener,
-                )));
-                adverts.push(advert.clone());
-                info!(rule_id, subject = %subject_label, advert = %advert, listen = %local, "TCP listener bound");
-            }
-            Ok(BoundRule::Udp(socket)) => {
-                udp_sockets.insert(rule_id, Arc::clone(socket));
-                tasks.push(tokio::spawn(run_server_udp_socket(
-                    connection.clone(),
                     Arc::clone(&udp_state),
-                    rule_id,
-                    Arc::clone(socket),
-                )));
+                    &mut udp_sockets,
+                ));
                 adverts.push(advert.clone());
-                info!(rule_id, subject = %subject_label, advert = %advert, listen = %socket.local_addr().unwrap(), "UDP listener bound");
+                info!(rule_id, subject = %subject_label, advert = %advert, %protocol, listen = %listen, "listener bound");
             }
             Err(message) => {
                 warn!(rule_id, subject = %subject_label, %message, "client advert not bound")
@@ -636,13 +736,52 @@ async fn handle_server_connection(connection: Connection, auth: Option<TokenConf
     info!(remote = %remote, subject = %subject_label, adverts = ?adverts, "client disconnected, listeners released");
     Ok(())
 }
-
+/// One listener bound for a publish rule
 enum BoundRule {
+    /// A TCP listener
     Tcp(Arc<TcpListener>),
+    /// A UDP socket
     Udp(Arc<UdpSocket>),
 }
 
 impl BoundRule {
+    fn protocol(&self) -> Protocol {
+        match self {
+            BoundRule::Tcp(_) => Protocol::Tcp,
+            BoundRule::Udp(_) => Protocol::Udp,
+        }
+    }
+
+    fn local_addr(&self) -> SocketAddr {
+        match self {
+            BoundRule::Tcp(listener) => listener.local_addr().unwrap(),
+            BoundRule::Udp(socket) => socket.local_addr().unwrap(),
+        }
+    }
+
+    /// Spawn this rule's server loop. UDP sockets are also registered
+    /// in `udp_sockets` so the connection's reply router can find
+    /// them by rule id.
+    fn spawn(
+        self,
+        connection: Connection,
+        rule_id: u32,
+        udp_state: Arc<Mutex<ServerUdpState>>,
+        udp_sockets: &mut HashMap<u32, Arc<UdpSocket>>,
+    ) -> tokio::task::JoinHandle<()> {
+        match self {
+            BoundRule::Tcp(listener) => {
+                tokio::spawn(run_server_tcp_accepts(connection, rule_id, listener))
+            }
+            BoundRule::Udp(socket) => {
+                udp_sockets.insert(rule_id, Arc::clone(&socket));
+                tokio::spawn(run_server_udp_socket(
+                    connection, udp_state, rule_id, socket,
+                ))
+            }
+        }
+    }
+
     fn bind(rule: &Publish) -> std::io::Result<Self> {
         match rule.protocol {
             Protocol::Tcp => {
@@ -669,14 +808,16 @@ impl BoundRule {
 /// connection to the client.
 async fn run_server_tcp_accepts(connection: Connection, rule_id: u32, listener: Arc<TcpListener>) {
     loop {
-        let (mut tcp, _) = match listener.accept().await {
+        let (tcp, _) = match listener.accept().await {
             Ok(accepted) => accepted,
             Err(error) => {
                 warn!(rule_id, %error, "TCP accept failed");
                 continue;
             }
         };
+        // Clone the connection handle for the spawned task so it can open a
         let connection = connection.clone();
+        // Spawn a task to handle the TCP connection and forward it over QUIC.
         tokio::spawn(async move {
             let (send, recv) = match connection.open_bi().await {
                 Ok(streams) => streams,
@@ -694,6 +835,8 @@ async fn run_server_tcp_accepts(connection: Connection, rule_id: u32, listener: 
                 return;
             }
             let _ = stream.flush().await;
+            let mut stream = TracedStream::new(stream, rule_id, "to_target");
+            let mut tcp = TracedStream::new(tcp, rule_id, "from_target");
             if let Err(error) = tokio::io::copy_bidirectional(&mut stream, &mut tcp).await {
                 debug!(rule_id, %error, "forwarded TCP connection ended");
             }
@@ -782,47 +925,6 @@ fn max_datagram_size(connection: &Connection) -> usize {
         .unwrap_or(FALLBACK_MAX_DATAGRAM)
 }
 
-/// A bidirectional QUIC stream as one `AsyncRead + AsyncWrite` value,
-/// for use with `tokio::io::copy_bidirectional`.
-struct BiStream {
-    send: SendStream,
-    recv: RecvStream,
-}
-
-impl BiStream {
-    fn new(send: SendStream, recv: RecvStream) -> Self {
-        Self { send, recv }
-    }
-}
-
-impl AsyncRead for BiStream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.recv).poll_read(cx, buf)
-    }
-}
-
-impl AsyncWrite for BiStream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        <SendStream as AsyncWrite>::poll_write(Pin::new(&mut self.send), cx, buf)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.send).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.send).poll_shutdown(cx)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -904,19 +1006,24 @@ mod tests {
         let server_endpoint =
             quic::server_endpoint("127.0.0.1:0".parse().unwrap(), &identity).unwrap();
         let transport_addr = server_endpoint.local_addr().unwrap();
-        let server_task = tokio::spawn(QuicUserspaceBackend::run_server(server_endpoint, None));
+        let server_task = tokio::spawn(
+            crate::backends::ForwardingBackend::QuicUserspace(QuicUserspaceBackend)
+                .run_server(server_endpoint, None),
+        );
 
         let client_endpoint = quic::client_endpoint("127.0.0.1:0".parse().unwrap(), None).unwrap();
         let relay_addr = transport_addr.to_string();
-        let client_task = tokio::spawn(QuicUserspaceBackend::run_client(
-            client_endpoint,
-            relay_addr,
-            None,
-            vec![
-                publish(tcp_listen, tcp_target, Protocol::Tcp),
-                publish(udp_listen, udp_target, Protocol::Udp),
-            ],
-        ));
+        let client_task = tokio::spawn(
+            crate::backends::ForwardingBackend::QuicUserspace(QuicUserspaceBackend).run_client(
+                client_endpoint,
+                relay_addr,
+                None,
+                vec![
+                    publish(tcp_listen, tcp_target, Protocol::Tcp),
+                    publish(udp_listen, udp_target, Protocol::Udp),
+                ],
+            ),
+        );
 
         // TCP: connect (retrying until the listener is bound), send,
         // and read the echo back over the same connection.
@@ -994,18 +1101,20 @@ mod tests {
         let server_endpoint =
             quic::server_endpoint("127.0.0.1:0".parse().unwrap(), &identity).unwrap();
         let transport_addr = server_endpoint.local_addr().unwrap();
-        let server_task = tokio::spawn(QuicUserspaceBackend::run_server(
-            server_endpoint,
-            Some(auth),
-        ));
+        let server_task = tokio::spawn(
+            crate::backends::ForwardingBackend::QuicUserspace(QuicUserspaceBackend)
+                .run_server(server_endpoint, Some(auth)),
+        );
 
         let client_endpoint = quic::client_endpoint("127.0.0.1:0".parse().unwrap(), None).unwrap();
-        let client_task = tokio::spawn(QuicUserspaceBackend::run_client(
-            client_endpoint,
-            transport_addr.to_string(),
-            Some(token),
-            rules,
-        ));
+        let client_task = tokio::spawn(
+            crate::backends::ForwardingBackend::QuicUserspace(QuicUserspaceBackend).run_client(
+                client_endpoint,
+                transport_addr.to_string(),
+                Some(token),
+                rules,
+            ),
+        );
 
         // The authorized TCP rule forwards.
         let tcp_addr: SocketAddr = format!("127.0.0.1:{tcp_listen}").parse().unwrap();

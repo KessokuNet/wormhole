@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use clap::Args;
 use stable_eyre::eyre::Result;
-use wormhole_core::backends::{BackendKind, ForwardingBackend, QuicUserspaceBackend};
+use wormhole_core::backends::{BackendKind, ForwardingBackend, ForwardingBackendTrait};
 use wormhole_core::crypto;
 use wormhole_core::quic;
 
@@ -71,7 +71,7 @@ pub async fn run(args: ServerArgs) -> Result<()> {
         token_audience,
     } = args;
 
-    let forwarding = ForwardingBackend::new(backend)?;
+    let forwarding = ForwardingBackend::new(backend);
     tracing::info!(backend = %forwarding.kind(), "forwarding backend selected");
     let identity = match (&tls_cert, &tls_key) {
         (Some(cert), Some(key)) => load_cert_key(cert, key)?,
@@ -97,7 +97,7 @@ pub async fn run(args: ServerArgs) -> Result<()> {
             None
         }
     };
-    let run = QuicUserspaceBackend::run_server(endpoint.clone(), auth);
+    let run = forwarding.run_server(endpoint.clone(), auth);
     tokio::pin!(run);
     tokio::select! {
         result = &mut run => result?,

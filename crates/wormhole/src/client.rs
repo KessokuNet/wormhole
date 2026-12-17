@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use clap::Args;
 use stable_eyre::eyre::{Result, eyre};
-use wormhole_core::backends::QuicUserspaceBackend;
+use wormhole_core::backends::{BackendKind, ForwardingBackend, ForwardingBackendTrait};
 use wormhole_core::crypto;
 use wormhole_core::publish::Publish;
 use wormhole_core::quic;
@@ -114,7 +114,8 @@ pub async fn run(args: ClientArgs) -> Result<()> {
     };
     tracing::info!(local_addr = %endpoint.local_addr()?, "QUIC transport endpoint ready");
 
-    let run = QuicUserspaceBackend::run_client(endpoint.clone(), relay_addr, token, publish);
+    let backend = ForwardingBackend::new(BackendKind::default());
+    let run = backend.run_client(endpoint.clone(), relay_addr, token, publish);
     tokio::pin!(run);
     tokio::select! {
         result = &mut run => result?,

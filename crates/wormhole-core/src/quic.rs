@@ -34,6 +34,19 @@ fn transport_config() -> Arc<TransportConfig> {
     config.max_concurrent_bidi_streams(MAX_BIDI_STREAMS.into());
     config.datagram_receive_buffer_size(Some(DATAGRAM_RECEIVE_BUFFER_SIZE));
     config.keep_alive_interval(Some(KEEP_ALIVE_INTERVAL));
+    // BBR seemed to work better than cubic for lossy paths, so we keep it by default
+    match std::env::var("WORMHOLE_CC").as_deref() {
+        Ok("cubic") => {
+            config
+                .congestion_controller_factory(Arc::new(quinn::congestion::CubicConfig::default()));
+        }
+        Ok(other) if !other.is_empty() && other != "bbr" => {
+            tracing::warn!(cc = other, "unknown WORMHOLE_CC, keeping BBR");
+        }
+        _ => {
+            config.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+        }
+    }
     Arc::new(config)
 }
 

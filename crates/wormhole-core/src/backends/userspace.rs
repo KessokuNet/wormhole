@@ -33,6 +33,12 @@ use crate::protocol::{
 use crate::publish::{DEFAULT_LISTEN_IP, Protocol, Publish, PublishError};
 use crate::quic;
 
+/// Buffer size for forwarded TCP copies, in each direction.
+/// `tokio::io::copy_bidirectional` defaults to 8 KiB; larger buffers
+/// cut the number of read/write round trips through the QUIC stream
+/// on bulk transfers.
+const COPY_BUF: usize = 256 * 1024;
+
 /// Idle time after which a UDP flow expires on both sides.
 const FLOW_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -361,9 +367,19 @@ async fn run_client_streams(connection: Connection, rules: Arc<Vec<Publish>>) {
                     return;
                 }
             };
+            // Forwarded data is already packetized for QUIC; Nagle on
+            // the local socket only adds delay.
+            let _ = target.set_nodelay(true);
             let mut stream = TracedStream::new(BiStream::new(send, recv), rule_id, "to_target");
             let mut target = TracedStream::new(target, rule_id, "from_target");
-            if let Err(error) = tokio::io::copy_bidirectional(&mut stream, &mut target).await {
+            if let Err(error) = tokio::io::copy_bidirectional_with_sizes(
+                &mut stream,
+                &mut target,
+                COPY_BUF,
+                COPY_BUF,
+            )
+            .await
+            {
                 debug!(rule_id, %error, "forwarded TCP stream ended");
             }
         });
@@ -857,6 +873,9 @@ async fn run_server_tcp_accepts(connection: Connection, rule_id: u32, listener: 
                 continue;
             }
         };
+        // Forwarded data is already packetized for QUIC; Nagle on the
+        // local socket only adds delay.
+        let _ = tcp.set_nodelay(true);
         // Clone the connection handle for the spawned task so it can open a
         let connection = connection.clone();
         // Spawn a task to handle the TCP connection and forward it over QUIC.
@@ -879,7 +898,10 @@ async fn run_server_tcp_accepts(connection: Connection, rule_id: u32, listener: 
             let _ = stream.flush().await;
             let mut stream = TracedStream::new(stream, rule_id, "to_target");
             let mut tcp = TracedStream::new(tcp, rule_id, "from_target");
-            if let Err(error) = tokio::io::copy_bidirectional(&mut stream, &mut tcp).await {
+            if let Err(error) =
+                tokio::io::copy_bidirectional_with_sizes(&mut stream, &mut tcp, COPY_BUF, COPY_BUF)
+                    .await
+            {
                 debug!(rule_id, %error, "forwarded TCP connection ended");
             }
         });

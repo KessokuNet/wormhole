@@ -1,0 +1,20 @@
+{
+  "tab_size": 4,
+  "format_on_save": "on",
+  "languages": {
+    "Rust": {
+      "tab_size": 4,
+      "preferred_line_length": 100,
+      "format_on_save": "on",
+      "formatter": "language_server"
+    },
+    "TOML": {
+      "tab_size": 2,
+      "format_on_save": "on"
+    },
+    "Markdown": {
+      "tab_size": 2,
+      "format_on_save": "off"
+    }
+  }
+}

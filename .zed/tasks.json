@@ -1,0 +1,23 @@
+[
+  {
+    "label": "cargo check",
+    "command": "cargo",
+    "args": ["check", "--workspace", "--all-targets"],
+    "cwd": "$ZED_WORKTREE_ROOT",
+    "reveal": "always"
+  },
+  {
+    "label": "cargo test",
+    "command": "cargo",
+    "args": ["test", "--workspace"],
+    "cwd": "$ZED_WORKTREE_ROOT",
+    "reveal": "always"
+  },
+  {
+    "label": "cargo fmt",
+    "command": "cargo",
+    "args": ["fmt", "--all"],
+    "cwd": "$ZED_WORKTREE_ROOT",
+    "reveal": "always"
+  }
+]

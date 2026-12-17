@@ -131,9 +131,44 @@ against an account database. It is stored in the token and appears
 in the server log, so you can tell clients apart.
 
 > [!WARNING]
-> Mint the token with `-p` for every rule the client will request.
-> A token minted without `-p` authorizes no ports: authentication
+> Mint the token with `--allow` entries (or legacy `-p` rules) for
+> every rule the client will request. A token minted without any
+> allowance authorizes no ports: authentication
 > succeeds, then every rule is rejected as `not authorized by token`.
+
+Authorization matches field by field against the token's structured
+`allow` entries. Listen port, protocol, target host, and target port
+each match only when present in the entry; an omitted field matches
+anything. So `--allow 5353/udp` authorizes any target on UDP 5353,
+and `--allow *` authorizes any port. Changing the target of a port
+whose entry names a target is a different rule and needs a reminted
+token (see Rotation). This keeps a specifically scoped token from
+being retargeted at arbitrary internal hosts behind the client.
+
+### Minting a token for specific ports
+
+The token's publish list is its ACL. To mint a token for specific
+ports:
+
+1. Write down every rule the client will request, in publish syntax
+   (`$listen_port:$target_host:$target_port[/$protocol]`). Include
+   rules for services on other hosts behind the client by naming
+   their addresses as targets.
+2. Mint one token for that client, listing exactly those rules:
+
+    ```sh
+    TOKEN=$(wormhole token mint --key token.key \
+        --subject $client_name --ttl 24h \
+        --allow $listen_port:$target_host:$target_port)
+    ```
+
+    Repeat `--allow` once per entry. Omit the target to authorize
+    any target on that listen port, and use `--allow *` for any
+    port. Legacy `-p` rules are still accepted and become exact
+    entries. Use `--ttl never` only when the token must not expire:
+    it remains valid until the signing key is rotated.
+3. Verify the decoded claims list exactly those rules (next
+   paragraph), then store the token on the client and restart it.
 
 Inspect a token's claims (subject, expiry, authorized rules) by
 decoding its payload:
@@ -146,6 +181,53 @@ Store the token only on Node B, in its environment: for example a
 mode `0600` `.env` file loaded by direnv, or the shell environment
 when the client starts. The client reads `WORMHOLE_TOKEN` at
 startup. Never commit a token to version control.
+
+#### Allow entry forms
+
+Each `--allow` entry is one ACL rule. The grammar is:
+
+```text
+--allow $listen_port[:$target_host:$target_port][/$protocol]
+--allow *[/$protocol]
+```
+
+The protocol defaults to `tcp`. A `*` listen port means any port,
+and a `*` target host means any host. Omitting the target means any
+target at all on that listen port.
+
+| Entry | Authorizes |
+|---|---|
+| `--allow 25565:192.168.1.37:25565` | Only relay port 25565 to `192.168.1.37:25565` over TCP |
+| `--allow 25565` | Relay port 25565 to any TCP target |
+| `--allow 5353/udp` | Relay port 5353 to any UDP target |
+| `--allow 8080:*:80` | Relay port 8080 to port 80 on any host over TCP |
+| `--allow *` | Any TCP port to any target |
+| `--allow */udp` | Any UDP port to any target |
+
+Combine entries freely, one `--allow` per entry:
+
+```sh
+TOKEN=$(wormhole token mint --key token.key \
+    --subject $client_name --ttl 24h \
+    --allow 25565:192.168.1.37:25565 \
+    --allow 5353/udp)
+```
+
+The client itself does not change: it still requests ordinary
+publish rules with `-p`, and the relay checks each request against
+the token. A request inside an any-target entry needs no remint
+when the target changes. A request outside every entry is rejected
+as `not authorized by token`. Updating the token in the client's
+environment always requires restarting the client.
+
+`--ttl never` mints a token whose `exp` claim is `null`: it never
+expires and stays valid until the signing key is rotated. Prefer a
+finite `--ttl` (the default is `24h`) unless the client cannot be
+reconfigured on expiry.
+
+Legacy `-p` rules at mint time are still accepted and become exact
+entries. Tokens minted by older versions carry their rules in the
+`publish` claim instead of `allow`; the relay accepts both forms.
 
 ### Run authenticated
 

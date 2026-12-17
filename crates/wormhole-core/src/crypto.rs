@@ -164,10 +164,6 @@ pub fn load_pem(cert_pem: &str, key_pem: &str) -> Result<CertKeyPair> {
 }
 
 /// Claims carried by a client token.
-///
-/// `publish` lists the canonical publish specs the token authorizes,
-/// in the bracket-grouped form of [`crate::publish::Publish`]'s
-/// `Display`. The relay server binds only rules that appear here.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TokenClaims {
     /// Client identity the token was minted for.
@@ -176,15 +172,197 @@ pub struct TokenClaims {
     pub iss: String,
     /// Intended relay audience. The relay requires an exact match.
     pub aud: String,
-    /// Expiry, Unix seconds.
-    pub exp: u64,
+    /// Expiry, Unix seconds. `None` means the token never expires;
+    /// it stays valid until the signing key is rotated.
+    pub exp: Option<u64>,
     /// Issued-at, Unix seconds.
     pub iat: u64,
     /// Unique token id.
     pub jti: String,
-    /// Publish specs this token authorizes.
-    #[serde(default)]
+    /// Structured authorization rules. A `None` field is a wildcard
+    /// (any listen IP/port, any protocol, or any target, per field).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow: Vec<TokenRule>,
+    /// Legacy authorization: canonical publish specs. Tokens minted
+    /// before structured rules existed carry their rules here and are
+    /// still accepted. New tokens leave this empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub publish: Vec<String>,
+}
+
+impl TokenClaims {
+    /// Whether this token authorizes `rule`, by structured match or
+    /// by exact legacy publish string.
+    pub fn allows(&self, rule: &crate::publish::Publish) -> bool {
+        self.allow.iter().any(|allowed| allowed.matches(rule))
+            || self.publish.iter().any(|spec| spec == &rule.to_string())
+    }
+}
+
+/// One authorization entry in a token. Every field is optional;
+/// an absent field matches anything, so an all-absent rule
+/// authorizes every forwarded service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenRule {
+    /// Listen IP, or `None` for any. The unspecified address
+    /// (`0.0.0.0` or `::`) also matches any listen IP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_ip: Option<String>,
+    /// Listen port, or `None` for any port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_port: Option<u16>,
+    /// `tcp` or `udp`, or `None` for either.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+    /// Target host, or `None` for any host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_host: Option<String>,
+    /// Target port, or `None` for any port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_port: Option<u16>,
+}
+
+impl TokenRule {
+    /// A rule authorizing exactly this publish rule, with nothing
+    /// wildcarded. Used to convert legacy `-p` minting inputs.
+    pub fn from_publish(rule: &crate::publish::Publish) -> Self {
+        Self {
+            listen_ip: Some(rule.listen.ip().to_string()),
+            listen_port: Some(rule.listen.port()),
+            protocol: Some(rule.protocol.to_string()),
+            target_host: Some(rule.target_host.clone()),
+            target_port: Some(rule.target_port),
+        }
+    }
+
+    /// Whether `rule` matches this entry field by field. Absent
+    /// fields match anything; an unspecified listen IP matches any
+    /// listen IP.
+    pub fn matches(&self, rule: &crate::publish::Publish) -> bool {
+        if self
+            .listen_port
+            .is_some_and(|port| port != rule.listen.port())
+        {
+            return false;
+        }
+        if self
+            .protocol
+            .as_deref()
+            .is_some_and(|protocol| !protocol.eq_ignore_ascii_case(&rule.protocol.to_string()))
+        {
+            return false;
+        }
+        if let Some(ip) = &self.listen_ip {
+            match ip.parse::<std::net::IpAddr>() {
+                Ok(ip) if !ip.is_unspecified() && ip != rule.listen.ip() => {
+                    return false;
+                }
+                Ok(_) => {}
+                Err(_) if ip != "*" => return false,
+                Err(_) => {}
+            }
+        }
+        if self
+            .target_host
+            .as_deref()
+            .is_some_and(|host| host != "*" && !hosts_equal(host, &rule.target_host))
+        {
+            return false;
+        }
+        if self
+            .target_port
+            .is_some_and(|port| port != rule.target_port)
+        {
+            return false;
+        }
+        true
+    }
+}
+
+fn hosts_equal(a: &str, b: &str) -> bool {
+    match (a.parse::<std::net::IpAddr>(), b.parse::<std::net::IpAddr>()) {
+        (Ok(a_ip), Ok(b_ip)) => a_ip == b_ip,
+        _ => a.eq_ignore_ascii_case(b),
+    }
+}
+
+/// Parse one `--allow` rule for `token mint`.
+///
+/// Grammar:
+///
+/// ```text
+/// $listen[/tcp|udp]                       any target
+/// $listen:$target_host:$target_port[/tcp|udp]
+/// ```
+///
+/// `$listen` is a port number or `*` (any port). `$target_host` may
+/// be `*` (any host). The protocol defaults to `tcp`.
+pub fn parse_allow_rule(spec: &str) -> Result<TokenRule> {
+    fn invalid(spec: &str) -> Error {
+        Error::Protocol(format!("invalid allow rule `{spec}`"))
+    }
+    fn parse_port(token: &str, spec: &str) -> Result<u16> {
+        match token.parse::<u16>() {
+            Ok(0) | Err(_) => Err(invalid(spec)),
+            Ok(port) => Ok(port),
+        }
+    }
+
+    let (base, protocol) = match spec.rsplit_once('/') {
+        Some((base, proto)) => {
+            let protocol = match proto.to_ascii_lowercase().as_str() {
+                "tcp" => "tcp",
+                "udp" => "udp",
+                _ => return Err(invalid(spec)),
+            };
+            (base, Some(protocol.to_owned()))
+        }
+        None => (spec, None),
+    };
+
+    let (listen, target_host, target_port) = match base.split_once(':') {
+        None => (base, None, None),
+        Some((listen, rest)) => {
+            let (host, port) = rest.rsplit_once(':').ok_or_else(|| invalid(spec))?;
+            (listen, Some(host), Some(port))
+        }
+    };
+
+    let listen_port = if listen == "*" {
+        None
+    } else {
+        Some(parse_port(listen, spec)?)
+    };
+    let target_host = target_host.map(|host| {
+        let host = host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(host);
+        if host == "*" {
+            None
+        } else if host.is_empty() || host.chars().any(|c| c.is_whitespace()) {
+            Some(String::new()) // marker, rejected below
+        } else {
+            Some(host.to_owned())
+        }
+    });
+    let target_host = match target_host {
+        Some(Some(host)) if !host.is_empty() => Some(host),
+        Some(Some(_)) => return Err(invalid(spec)),
+        _ => None,
+    };
+    let target_port = match target_port {
+        Some(port) => Some(parse_port(port, spec)?),
+        None => None,
+    };
+
+    Ok(TokenRule {
+        listen_ip: None,
+        listen_port,
+        protocol: Some(protocol.unwrap_or_else(|| "tcp".to_owned())),
+        target_host,
+        target_port,
+    })
 }
 
 /// Default token issuer, shared by minting (`token mint`) and the
@@ -219,20 +397,21 @@ pub fn generate_signing_key() -> Result<(String, String)> {
     Ok((key_pair.serialize_pem(), key_pair.public_key_pem()))
 }
 
-/// Build claims for a new token expiring at `expires_at` (Unix seconds).
+/// Build claims for a new token. `expires_at` of `None` mints a
+/// token that never expires.
 #[tracing::instrument(
     level = "info",
-    skip(subject, issuer, audience, publish),
-    fields(subject = %subject, issuer = %issuer, audience = %audience, expires_at)
+    skip(subject, issuer, audience, allow),
+    fields(subject = %subject, issuer = %issuer, audience = %audience, expires_at = ?expires_at, allow_rules = allow.len())
 )]
 pub fn new_token_claims(
     subject: &str,
     issuer: &str,
     audience: &str,
-    publish: Vec<String>,
-    expires_at: u64,
+    allow: Vec<TokenRule>,
+    expires_at: Option<u64>,
 ) -> TokenClaims {
-    info!(%subject, %issuer, %audience, expires_at, publish = ?publish, "building token claims");
+    info!(%subject, %issuer, %audience, expires_at = ?expires_at, allow_rules = allow.len(), "building token claims");
     TokenClaims {
         sub: subject.to_owned(),
         iss: issuer.to_owned(),
@@ -240,7 +419,8 @@ pub fn new_token_claims(
         exp: expires_at,
         iat: now_unix(),
         jti: new_jti(),
-        publish,
+        allow,
+        publish: Vec::new(),
     }
 }
 
@@ -252,8 +432,9 @@ pub fn new_token_claims(
         sub = %claims.sub,
         iss = %claims.iss,
         aud = %claims.aud,
-        exp = claims.exp,
-        publish_rules = claims.publish.len()
+        exp = ?claims.exp,
+        allow_rules = claims.allow.len(),
+        legacy_rules = claims.publish.len()
     )
 )]
 pub fn mint_token(signing_key_pem: &str, claims: &TokenClaims) -> Result<String> {
@@ -263,7 +444,8 @@ pub fn mint_token(signing_key_pem: &str, claims: &TokenClaims) -> Result<String>
 }
 
 /// Verify a JWT against the configured public key, issuer, and
-/// audience, including expiry.
+/// audience. Expiry is enforced when the token carries an `exp`;
+/// a token without one never expires.
 #[tracing::instrument(
     level = "info",
     skip(token, config),
@@ -275,7 +457,17 @@ pub fn verify_token(token: &str, config: &TokenConfig) -> Result<TokenClaims> {
     let mut validation = Validation::new(Algorithm::EdDSA);
     validation.set_issuer(&[&config.issuer]);
     validation.set_audience(&[&config.audience]);
-    Ok(decode::<TokenClaims>(token, &key, &validation)?.claims)
+    // `exp` is optional in our tokens (null means never expires), so
+    // do not require it and check it manually below.
+    validation.required_spec_claims.remove("exp");
+    validation.validate_exp = false;
+    let claims = decode::<TokenClaims>(token, &key, &validation)?.claims;
+    if claims.exp.is_some_and(|exp| exp <= now_unix()) {
+        return Err(Error::Jwt(
+            jsonwebtoken::errors::ErrorKind::ExpiredSignature.into(),
+        ));
+    }
+    Ok(claims)
 }
 
 fn now_unix() -> u64 {
@@ -402,19 +594,24 @@ mod tests {
             "alice",
             "wormhole",
             "wormhole-relay",
-            vec!["[0.0.0.0:8080]:[127.0.0.1:80]/tcp".to_owned()],
-            now_unix() + 3600,
+            vec![TokenRule::from_publish(
+                &"[0.0.0.0:8080]:[127.0.0.1:80]/tcp"
+                    .parse::<crate::publish::Publish>()
+                    .unwrap(),
+            )],
+            Some(now_unix() + 3600),
         );
         let token = mint_token(&private_pem, &claims).unwrap();
         let verified = verify_token(&token, &config).unwrap();
         assert_eq!(verified.sub, "alice");
-        assert_eq!(verified.publish, claims.publish);
+        assert_eq!(verified.allow, claims.allow);
+        assert_eq!(verified.exp, claims.exp);
         assert_eq!(verified.jti.len(), 32);
 
         // Expired, tampered, and wrong-audience tokens are rejected.
         let expired = mint_token(
             &private_pem,
-            &new_token_claims("alice", "wormhole", "wormhole-relay", vec![], 0),
+            &new_token_claims("alice", "wormhole", "wormhole-relay", vec![], Some(0)),
         )
         .unwrap();
         assert!(verify_token(&expired, &config).is_err());
@@ -432,10 +629,84 @@ mod tests {
                 "wormhole",
                 "other-relay",
                 vec![],
-                now_unix() + 3600,
+                Some(now_unix() + 3600),
             ),
         )
         .unwrap();
         assert!(verify_token(&wrong_audience, &config).is_err());
+
+        // A token with no expiry verifies and reports exp as None.
+        let never = mint_token(
+            &private_pem,
+            &new_token_claims("alice", "wormhole", "wormhole-relay", vec![], None),
+        )
+        .unwrap();
+        assert_eq!(verify_token(&never, &config).unwrap().exp, None);
+    }
+
+    #[test]
+    fn allow_rule_parsing_and_matching() {
+        use crate::publish::Publish;
+
+        let rule = |listen_port: Option<u16>,
+                    protocol: Option<&str>,
+                    target_host: Option<&str>,
+                    target_port: Option<u16>| TokenRule {
+            listen_ip: None,
+            listen_port,
+            protocol: protocol.map(str::to_owned),
+            target_host: target_host.map(str::to_owned),
+            target_port,
+        };
+        let cases = [
+            (
+                "25565:192.168.1.37:25565",
+                rule(Some(25565), Some("tcp"), Some("192.168.1.37"), Some(25565)),
+            ),
+            ("5353/udp", rule(Some(5353), Some("udp"), None, None)),
+            ("25565", rule(Some(25565), Some("tcp"), None, None)),
+            ("*", rule(None, Some("tcp"), None, None)),
+            ("*/udp", rule(None, Some("udp"), None, None)),
+            ("8080:*:80", rule(Some(8080), Some("tcp"), None, Some(80))),
+        ];
+        for (spec, want) in cases {
+            assert_eq!(parse_allow_rule(spec).unwrap(), want, "{spec}");
+        }
+        for spec in [
+            "",
+            "0",
+            "99999",
+            "abc",
+            "8080:host",
+            "8080:host:0",
+            "8080/foo",
+        ] {
+            assert!(parse_allow_rule(spec).is_err(), "{spec}");
+        }
+
+        let publish = |spec: &str| spec.parse::<Publish>().unwrap();
+        let exact = parse_allow_rule("25565:192.168.1.37:25565").unwrap();
+        assert!(exact.matches(&publish("25565:192.168.1.37:25565")));
+        assert!(!exact.matches(&publish("25565:127.0.0.1:25565")));
+        assert!(!exact.matches(&publish("25565:192.168.1.37:25566")));
+        assert!(!exact.matches(&publish("25565:192.168.1.37:25565/udp")));
+
+        let any_target = parse_allow_rule("25565").unwrap();
+        assert!(any_target.matches(&publish("25565:10.0.0.9:9999")));
+
+        let any_port = parse_allow_rule("*").unwrap();
+        assert!(any_port.matches(&publish("8080:127.0.0.1:80")));
+        assert!(!any_port.matches(&publish("8080:127.0.0.1:80/udp")));
+
+        // A token rule with an unspecified listen IP matches any
+        // requested listen IP (e.g. after server-side defaulting).
+        let wildcard_listen = TokenRule::from_publish(&publish("[0.0.0.0:8080]:[127.0.0.1:80]"));
+        assert!(wildcard_listen.matches(&publish("127.0.0.1:8080:127.0.0.1:80")));
+
+        // Legacy publish strings still authorize via TokenClaims::allows.
+        let mut legacy = new_token_claims("alice", "wormhole", "wormhole-relay", vec![], None);
+        legacy.publish = vec!["[0.0.0.0:8080]:[127.0.0.1:80]/tcp".to_owned()];
+        assert!(legacy.allows(&publish("8080:127.0.0.1:80")));
+        assert!(!legacy.allows(&publish("8080:127.0.0.1:81")));
     }
 }

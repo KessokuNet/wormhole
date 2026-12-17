@@ -9,7 +9,7 @@
 //! closes. A UDP flow with no traffic for [`FLOW_IDLE_TIMEOUT`] expires
 //! on both sides.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -619,7 +619,7 @@ async fn handle_server_connection(
     // bounds which publish rules this connection may request.
     let auth_line = read_line(&mut recv).await?;
     let presented = parse_auth_line(&auth_line);
-    let mut allowed: Option<HashSet<String>> = None;
+    let mut token_claims: Option<crate::crypto::TokenClaims> = None;
     let mut subject: Option<String> = None;
     if let Some(config) = &auth {
         let verified = match presented {
@@ -636,7 +636,7 @@ async fn handle_server_connection(
             Some(claims) => {
                 info!(subject = %claims.sub, remote = %remote, "client authenticated");
                 subject = Some(claims.sub.clone());
-                allowed = Some(claims.publish.into_iter().collect());
+                token_claims = Some(claims);
             }
             None => {
                 warn!(remote = %remote, "client presented no valid token");
@@ -666,9 +666,9 @@ async fn handle_server_connection(
         let parsed = line.parse::<Publish>().map_err(|error| error.to_string());
         let parsed = match parsed {
             Ok(rule)
-                if allowed
+                if token_claims
                     .as_ref()
-                    .is_some_and(|set| !set.contains(&rule.to_string())) =>
+                    .is_some_and(|claims| !claims.allows(&rule)) =>
             {
                 Err("not authorized by token".to_owned())
             }
@@ -1121,8 +1121,8 @@ mod tests {
             "alice",
             "wormhole",
             "wormhole-relay",
-            vec![rules[0].to_string()],
-            expires_at,
+            vec![crate::crypto::TokenRule::from_publish(&rules[0])],
+            Some(expires_at),
         );
         let token = crate::crypto::mint_token(&private_pem, &claims).unwrap();
         let auth = crate::crypto::TokenConfig {

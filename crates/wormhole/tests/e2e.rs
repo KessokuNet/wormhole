@@ -185,7 +185,7 @@ fn cli_end_to_end_with_tls_and_token_auth() {
         "e2e",
         "--ttl",
         "1h",
-        "-p",
+        "--allow",
         &format!("{tcp_listen}:127.0.0.1:{tcp_target}"),
     ]);
     let token = token.trim();

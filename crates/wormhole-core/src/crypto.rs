@@ -223,18 +223,6 @@ pub struct TokenRule {
 }
 
 impl TokenRule {
-    /// A rule authorizing exactly this publish rule, with nothing
-    /// wildcarded. Used to convert legacy `-p` minting inputs.
-    pub fn from_publish(rule: &crate::publish::Publish) -> Self {
-        Self {
-            listen_ip: Some(rule.listen.ip().to_string()),
-            listen_port: Some(rule.listen.port()),
-            protocol: Some(rule.protocol.to_string()),
-            target_host: Some(rule.target_host.clone()),
-            target_port: Some(rule.target_port),
-        }
-    }
-
     /// Whether `rule` matches this entry field by field. Absent
     /// fields match anything; an unspecified listen IP matches any
     /// listen IP.
@@ -594,11 +582,7 @@ mod tests {
             "alice",
             "wormhole",
             "wormhole-relay",
-            vec![TokenRule::from_publish(
-                &"[0.0.0.0:8080]:[127.0.0.1:80]/tcp"
-                    .parse::<crate::publish::Publish>()
-                    .unwrap(),
-            )],
+            vec![parse_allow_rule("8080:127.0.0.1:80").unwrap()],
             Some(now_unix() + 3600),
         );
         let token = mint_token(&private_pem, &claims).unwrap();
@@ -700,7 +684,13 @@ mod tests {
 
         // A token rule with an unspecified listen IP matches any
         // requested listen IP (e.g. after server-side defaulting).
-        let wildcard_listen = TokenRule::from_publish(&publish("[0.0.0.0:8080]:[127.0.0.1:80]"));
+        let wildcard_listen = TokenRule {
+            listen_ip: Some("0.0.0.0".to_owned()),
+            listen_port: Some(8080),
+            protocol: Some("tcp".to_owned()),
+            target_host: Some("127.0.0.1".to_owned()),
+            target_port: Some(80),
+        };
         assert!(wildcard_listen.matches(&publish("127.0.0.1:8080:127.0.0.1:80")));
 
         // Legacy publish strings still authorize via TokenClaims::allows.

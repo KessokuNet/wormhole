@@ -131,7 +131,7 @@ against an account database. It is stored in the token and appears
 in the server log, so you can tell clients apart.
 
 > [!WARNING]
-> Mint the token with `--allow` entries (or legacy `-p` rules) for
+> Mint the token with `--allow` entries for
 > every rule the client will request. A token minted without any
 > allowance authorizes no ports: authentication
 > succeeds, then every rule is rejected as `not authorized by token`.
@@ -164,8 +164,7 @@ ports:
 
     Repeat `--allow` once per entry. Omit the target to authorize
     any target on that listen port, and use `--allow *` for any
-    port. Legacy `-p` rules are still accepted and become exact
-    entries. Use `--ttl never` only when the token must not expire:
+    port. Use `--ttl never` only when the token must not expire:
     it remains valid until the signing key is rotated.
 3. Verify the decoded claims list exactly those rules (next
    paragraph), then store the token on the client and restart it.
@@ -225,9 +224,9 @@ expires and stays valid until the signing key is rotated. Prefer a
 finite `--ttl` (the default is `24h`) unless the client cannot be
 reconfigured on expiry.
 
-Legacy `-p` rules at mint time are still accepted and become exact
-entries. Tokens minted by older versions carry their rules in the
-`publish` claim instead of `allow`; the relay accepts both forms.
+Tokens minted by older versions carry their rules in the `publish`
+claim instead of `allow`; the relay accepts both forms, but new
+tokens should use `--allow` entries.
 
 ### Run authenticated
 

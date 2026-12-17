@@ -5,7 +5,6 @@ use std::path::PathBuf;
 use clap::Subcommand;
 use stable_eyre::eyre::{Result, eyre};
 use wormhole_core::crypto;
-use wormhole_core::publish::Publish;
 
 use crate::pem::write_pem_file;
 
@@ -32,9 +31,8 @@ pub enum TokenCommand {
     /// with redirection or command substitution. Authorization is
     /// structured: each `--allow` entry names a listen port (or `*`
     /// for any port), an optional target host:port, and a protocol;
-    /// omitted parts match anything. Legacy `-p` publish rules are
-    /// also accepted and become exact structured entries. The server
-    /// refuses any requested rule the token does not allow.
+    /// omitted parts match anything. The server refuses any
+    /// requested rule the token does not allow.
     Mint {
         /// Signing (private) key file (PEM) from `token keygen`
         #[arg(long = "key", required = true, value_name = "PATH")]
@@ -50,11 +48,6 @@ pub enum TokenCommand {
         /// target means any target on that listen port.
         #[arg(long = "allow", value_name = "RULE")]
         allow: Vec<String>,
-        /// Publish rule this token authorizes (may be repeated)
-        ///
-        /// Legacy form: converted to an exact structured allowance.
-        #[arg(short = 'p', long = "publish", value_name = "SPEC")]
-        publish: Vec<Publish>,
         /// Lifetime from now: seconds, or a number with an `s`, `m`,
         /// `h`, or `d` suffix, for example `45m`, `24h`, `30d`.
         /// `never` mints a token with no expiry (`exp` is null); it
@@ -87,7 +80,6 @@ pub fn run(command: TokenCommand) -> Result<()> {
             key,
             subject,
             allow,
-            publish,
             ttl,
             issuer,
             audience,
@@ -105,10 +97,7 @@ pub fn run(command: TokenCommand) -> Result<()> {
                     "minting token with no expiry; it remains valid until the signing key is rotated"
                 );
             }
-            let mut rules: Vec<crypto::TokenRule> = publish
-                .iter()
-                .map(crypto::TokenRule::from_publish)
-                .collect();
+            let mut rules: Vec<crypto::TokenRule> = Vec::new();
             for spec in &allow {
                 rules.push(crypto::parse_allow_rule(spec)?);
             }

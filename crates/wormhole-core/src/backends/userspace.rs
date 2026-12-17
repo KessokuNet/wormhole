@@ -30,7 +30,7 @@ use crate::protocol::{
     decode_datagram, encode_auth_line, encode_bind_result, encode_datagram, parse_auth_line,
     parse_bind_result, read_line,
 };
-use crate::publish::{DEFAULT_LISTEN_IP, Protocol, Publish};
+use crate::publish::{DEFAULT_LISTEN_IP, Protocol, Publish, PublishError};
 use crate::quic;
 
 /// Idle time after which a UDP flow expires on both sides.
@@ -692,7 +692,8 @@ async fn handle_server_connection(
                 {
                     effective.listen.set_ip(ip);
                 }
-                BoundRule::bind(&effective).map_err(|error| error.to_string())
+                let listen_port = effective.listen.port();
+                BoundRule::bind(&effective).map_err(|error| bind_error(&error, listen_port))
             }
             Err(message) => Err(message.clone()),
         };
@@ -836,6 +837,17 @@ impl BoundRule {
 
 /// Accept forwarded TCP connections and open one QUIC stream per
 /// connection to the client.
+/// Format a bind failure for the per-rule result line. Address in
+/// use gets the typed published-port error rather than the raw OS
+/// error.
+fn bind_error(error: &std::io::Error, listen_port: u16) -> String {
+    if error.kind() == std::io::ErrorKind::AddrInUse {
+        PublishError::PortAlreadyPublished(listen_port).to_string()
+    } else {
+        error.to_string()
+    }
+}
+
 async fn run_server_tcp_accepts(connection: Connection, rule_id: u32, listener: Arc<TcpListener>) {
     loop {
         let (tcp, _) = match listener.accept().await {
@@ -1121,7 +1133,13 @@ mod tests {
             "alice",
             "wormhole",
             "wormhole-relay",
-            vec![crate::crypto::TokenRule::from_publish(&rules[0])],
+            vec![crate::crypto::TokenRule {
+                listen_ip: Some(rules[0].listen.ip().to_string()),
+                listen_port: Some(rules[0].listen.port()),
+                protocol: Some(rules[0].protocol.to_string()),
+                target_host: Some(rules[0].target_host.clone()),
+                target_port: Some(rules[0].target_port),
+            }],
             Some(expires_at),
         );
         let token = crate::crypto::mint_token(&private_pem, &claims).unwrap();
@@ -1263,6 +1281,17 @@ mod tests {
 
         client_task.abort();
         server_task.abort();
+    }
+
+    #[test]
+    fn bind_error_names_published_port_for_addr_in_use() {
+        let in_use = std::io::Error::from(std::io::ErrorKind::AddrInUse);
+        assert_eq!(
+            bind_error(&in_use, 8080),
+            PublishError::PortAlreadyPublished(8080).to_string()
+        );
+        let other = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(bind_error(&other, 8080), other.to_string());
     }
 
     #[test]

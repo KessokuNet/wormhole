@@ -1,0 +1,18 @@
+# Rust build output
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local agent notes (see AGENTS.md)
+.agents/private/
+
+# Editor and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Local environment and secrets
+.env
+.env.*
+!.env.example

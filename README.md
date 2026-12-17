@@ -1,2 +1,3 @@
 # wormhole
-L3 tunnel for egress
+
+Wormhole is an L4 tunnel 

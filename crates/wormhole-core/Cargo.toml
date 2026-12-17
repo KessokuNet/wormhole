@@ -1,0 +1,10 @@
+[package]
+name = "wormhole-core"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+quinn.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+thiserror.workspace = true

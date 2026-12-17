@@ -3,6 +3,7 @@ use std::net::SocketAddr;
 use clap::{Parser, Subcommand};
 use stable_eyre::eyre::Result;
 use tracing_subscriber::EnvFilter;
+use wormhole_core::backends::{BackendKind, ForwardingBackend};
 use wormhole_core::publish::Publish;
 use wormhole_core::quic;
 
@@ -36,6 +37,13 @@ enum Command {
             value_name = "ADDR"
         )]
         transport_bind: SocketAddr,
+        /// Forwarding backend: `quic-userspace` or `xdp-ebpf`
+        #[arg(
+            long = "backend",
+            default_value = "quic-userspace",
+            value_name = "BACKEND"
+        )]
+        backend: BackendKind,
     },
     /// Run the ingress tunnel endpoint
     ///
@@ -88,7 +96,14 @@ async fn main() -> Result<()> {
     let identity = quic::generate_self_signed()?;
 
     let endpoint = match cli.command {
-        Command::Server { transport_bind } => quic::server_endpoint(transport_bind, &identity)?,
+        Command::Server {
+            transport_bind,
+            backend,
+        } => {
+            let forwarding = ForwardingBackend::new(backend)?;
+            tracing::info!(backend = %forwarding.kind(), "forwarding backend selected");
+            quic::server_endpoint(transport_bind, &identity)?
+        }
         Command::Client {
             transport_bind,
             publish,

@@ -22,9 +22,9 @@ the agent and code is required to be responsible for the code's correctness, sec
 - Comments explain non-obvious intent, constraints, or tradeoffs only.
   Do not comment code that is obvious from reading it.
 - Use ASCII arrows (`->`), not Unicode arrows.
-- Internal notes belong only in `.agents/private/`. That directory is
-  gitignored, so keep internal notes out of docs, comments, and other
-  committed files.
+- User-specific notes live in `.agents/private/`. That directory is
+  gitignored. Check there first for per-developer context, and keep
+  those notes out of docs, comments, and other committed files.
 
 ## Domain terms
 
@@ -36,6 +36,7 @@ the agent and code is required to be responsible for the code's correctness, sec
 - `-p`/`--publish` rules are forwarded ports requested by the client
   and bound by the relay server. See `docs/publish.md` for the syntax and
   semantics; keep it in sync when they change.
+
 
 ## Code
 

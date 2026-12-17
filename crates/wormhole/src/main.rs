@@ -52,6 +52,16 @@ enum Command {
     /// reverse tunnel, then forwards traffic arriving over the tunnel to
     /// the local service.
     Client {
+        /// Relay server address to connect to (`host:port`)
+        ///
+        /// Can also be set with the `WORMHOLE_RELAY_ADDR` environment variable.
+        #[arg(
+            long = "relay-addr",
+            env = "WORMHOLE_RELAY_ADDR",
+            required = true,
+            value_name = "ADDR"
+        )]
+        relay_addr: String,
         /// Local QUIC transport bind address (UDP)
         ///
         /// This is only the local socket for the outbound QUIC connection;
@@ -106,8 +116,10 @@ async fn main() -> Result<()> {
         }
         Command::Client {
             transport_bind,
+            relay_addr,
             publish,
         } => {
+            tracing::info!(relay_addr = %relay_addr, "relay server configured");
             if !publish.is_empty() {
                 tracing::info!(
                     publish = ?publish,

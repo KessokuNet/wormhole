@@ -13,6 +13,7 @@ use wormhole_core::quic;
 const RELAY_ADDR_ENV: &str = "WORMHOLE_RELAY_ADDR";
 const TOKEN_ENV: &str = "WORMHOLE_TOKEN";
 const TLS_CA_ENV: &str = "WORMHOLE_TLS_CA";
+const INSECURE_SKIP_VERIFY_ENV: &str = "WORMHOLE_INSECURE_SKIP_VERIFY";
 
 #[derive(Debug, Args)]
 pub struct ClientArgs {
@@ -31,7 +32,7 @@ pub struct ClientArgs {
     /// This gives encryption without authentication. It exists for
     /// local development with the server's per-process self-signed
     /// certificate. Leave it off whenever a trust root is available.
-    #[arg(long = "insecure-skip-verify", conflicts_with = "tls_ca")]
+    #[arg(env = INSECURE_SKIP_VERIFY_ENV, long = "insecure-skip-verify", conflicts_with = "tls_ca")]
     insecure_skip_verify: bool,
     /// CA certificate file (PEM) to trust for the relay server
     ///

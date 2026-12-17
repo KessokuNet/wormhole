@@ -3,17 +3,19 @@
 #
 # Run with either Docker Compose or Podman Compose:
 #
-#   cp wormhole.env.example wormhole.env
 #   docker compose -f compose.example.yml up --build
+#
+# Non-secret settings are inline below. Copy wormhole.env.example
+# to wormhole.env only to supply secrets (client token) or paths.
 #
 # Then visit http://localhost:8080/ and you should see the whoami
 # response (its hostname and your request headers), proxied through
 # the tunnel.
 
 # This example uses the no-authentication quickstart settings
-# (ephemeral server certificate, --insecure-skip-verify). For real
-# deployments, mount certificate/token files and drop the insecure
-# flag; see docs/USAGE.md.
+# (ephemeral server certificate, unverified client). For real
+# deployments, mount certificate/token files and unset
+# WORMHOLE_INSECURE_SKIP_VERIFY; see docs/USAGE.md.
 
 services:
     relay:
@@ -21,11 +23,15 @@ services:
             context: .
             dockerfile: Containerfile
         image: wormhole:local
-        # Server configuration comes from wormhole.env (see
-        # wormhole.env.example). Explicit flags would override it.
-        command: ["server"]
+        # Non-secret server settings inline. Explicit flags would
+        # override these; wormhole.env can add or override values
+        # such as certificate and token key paths.
+        environment:
+            WORMHOLE_TRANSPORT_BIND: "0.0.0.0:4433"
         env_file:
-            - wormhole.env
+            - path: wormhole.env
+              required: false
+        command: ["server"]
         ports:
             # QUIC transport
             - "4433:4433/udp"
@@ -40,13 +46,18 @@ services:
             context: .
             dockerfile: Containerfile
         image: wormhole:local
-        # The client reaches the relay by its compose service name and
-        # forwards relay port 8080 to the whoami container by name.
+        # The client reaches the relay by its compose service name
+        # and forwards relay port 8080 to the whoami container by
+        # name. The relay address is not secret, so it is inline;
+        # the token (a secret) comes from the optional env file.
+        environment:
+            WORMHOLE_RELAY_ADDR: "relay:4433"
+            WORMHOLE_INSECURE_SKIP_VERIFY: "true"
+        env_file:
+            - path: wormhole.env
+              required: false
         command:
             - client
-            - --relay-addr
-            - relay:4433
-            - --insecure-skip-verify
             - -p
             - 8080:whoami:80
         depends_on:

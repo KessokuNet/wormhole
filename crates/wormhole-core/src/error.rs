@@ -22,6 +22,18 @@ pub enum Error {
         #[source]
         source: std::io::Error,
     },
+
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+
+    #[error("failed to connect to relay server")]
+    Connect(#[from] quinn::ConnectError),
+
+    #[error("QUIC connection error: {0}")]
+    Connection(#[from] quinn::ConnectionError),
+
+    #[error("invalid tunnel protocol data: {0}")]
+    Protocol(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

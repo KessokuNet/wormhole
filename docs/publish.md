@@ -84,9 +84,23 @@ wormhole client -p 8080:3000 -p 8443:8443 -p 2222:127.0.0.1:22
 2. The client sends its publish rules to the server over the tunnel's
    control stream.
 3. The server binds each rule's `listen` address and port.
-4. For every connection accepted on a published port, the server opens a
-   tunnelled stream to the client, which dials the rule's
+4. For every TCP connection accepted on a published port, the server
+   opens one bidirectional QUIC stream to the client. The stream starts
+   with the rule index, and the client dials the rule's
    `$target_host:$target_port` and proxies bytes in both directions.
+5. UDP traffic on a published port travels as QUIC datagrams. Each
+   datagram carries a `$rule_id` and a `$flow_id` (4 bytes each, little
+   endian) ahead of the UDP payload. A flow is one source address
+   talking to one rule; the server allocates flow ids, and replies
+   carry the id of the datagram they answer. The client keeps one
+   socket per flow to the rule's target and returns replies as
+   datagrams. A flow with no traffic for 60 seconds expires on both
+   sides. A payload that does not fit in one QUIC datagram is dropped,
+   not fragmented.
+6. A rule that fails to bind (for example, a port already in use on the
+   server) is reported back to the client as a per-rule error. Other
+   rules in the same request still bind. Listeners belong to the client
+   connection that requested them: they close when that connection ends.
 
 
 ### Publishing vs. transport bind
@@ -168,12 +182,8 @@ Deliberate deviations, mostly consequences of being a reverse tunnel:
 
 ## Open questions
 
-- **UDP forwarding mechanism:** QUIC datagrams vs. streams, and how
-  session affinity/expiry should work for datagram "connections".
 - **Default listen IP:** IPv4 `0.0.0.0`. Whether omitting the
   listen IP should also/instead bind IPv6, and how that interacts with a
   bracketed IPv6 target, is undecided.
-- **Conflicts:** what happens when two clients publish the same listen
-  address, or a rule collides with another service on the server?
 - **Unix sockets** as targets (and possibly as listeners).
 - **Port ranges** and any `-P`-like convenience for local services.

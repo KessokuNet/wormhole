@@ -1542,10 +1542,13 @@ dependencies = [
 name = "wormhole-core"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "quinn",
  "rcgen",
  "rustls",
  "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

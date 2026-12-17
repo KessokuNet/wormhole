@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use clap::{Parser, Subcommand};
 use stable_eyre::eyre::Result;
 use tracing_subscriber::EnvFilter;
-use wormhole_core::backends::{BackendKind, ForwardingBackend};
+use wormhole_core::backends::{BackendKind, ForwardingBackend, QuicUserspaceBackend};
 use wormhole_core::publish::Publish;
 use wormhole_core::quic;
 
@@ -62,6 +62,13 @@ enum Command {
             value_name = "ADDR"
         )]
         relay_addr: String,
+        /// Accept any relay server certificate without verifying it
+        ///
+        /// This gives encryption without authentication. It exists for
+        /// local development with the server's per-process self-signed
+        /// certificate. Leave it off whenever a trust root is available.
+        #[arg(long = "insecure-skip-verify")]
+        insecure_skip_verify: bool,
         /// Local QUIC transport bind address (UDP)
         ///
         /// This is only the local socket for the outbound QUIC connection;
@@ -103,39 +110,56 @@ async fn main() -> Result<()> {
     init_tracing();
 
     let cli = Cli::parse();
-    let identity = quic::generate_self_signed()?;
 
-    let endpoint = match cli.command {
+    match cli.command {
         Command::Server {
             transport_bind,
             backend,
         } => {
             let forwarding = ForwardingBackend::new(backend)?;
             tracing::info!(backend = %forwarding.kind(), "forwarding backend selected");
-            quic::server_endpoint(transport_bind, &identity)?
+            let identity = quic::generate_self_signed()?;
+            let endpoint = quic::server_endpoint(transport_bind, &identity)?;
+            tracing::info!(local_addr = %endpoint.local_addr()?, "QUIC transport endpoint ready");
+
+            let run = QuicUserspaceBackend::run_server(endpoint.clone());
+            tokio::pin!(run);
+            tokio::select! {
+                result = &mut run => result?,
+                _ = tokio::signal::ctrl_c() => {},
+            }
+            endpoint.close(0u32.into(), b"shutdown");
         }
         Command::Client {
             transport_bind,
             relay_addr,
+            insecure_skip_verify,
             publish,
         } => {
-            tracing::info!(relay_addr = %relay_addr, "relay server configured");
-            if !publish.is_empty() {
-                tracing::info!(
-                    publish = ?publish,
-                    "publish rules parsed (forwarding not yet implemented)"
-                );
+            // Without --insecure-skip-verify the client trusts only a
+            // certificate it generated itself, so it cannot validate a
+            // relay server running as a separate process yet. That path
+            // exists for a future pinned or persisted trust root.
+            let endpoint = if insecure_skip_verify {
+                tracing::warn!("skipping relay server certificate verification");
+                quic::client_endpoint(transport_bind, None)?
+            } else {
+                let identity = quic::generate_self_signed()?;
+                quic::client_endpoint(transport_bind, Some(&identity))?
+            };
+            tracing::info!(local_addr = %endpoint.local_addr()?, "QUIC transport endpoint ready");
+
+            let run = QuicUserspaceBackend::run_client(endpoint.clone(), relay_addr, publish);
+            tokio::pin!(run);
+            tokio::select! {
+                result = &mut run => result?,
+                _ = tokio::signal::ctrl_c() => {},
             }
-            quic::client_endpoint(transport_bind, &identity)?
+            endpoint.close(0u32.into(), b"shutdown");
         }
-    };
+    }
 
-    tracing::info!(local_addr = %endpoint.local_addr()?, "QUIC transport endpoint ready");
-
-    tokio::signal::ctrl_c().await?;
-    endpoint.close(0u32.into(), b"shutdown");
     tracing::info!("shutdown complete");
-
     Ok(())
 }
 

@@ -3,6 +3,7 @@ members = ["crates/wormhole-core", "crates/wormhole"]
 resolver = "3"
 
 [workspace.dependencies]
+bytes = "1"
 clap = { version = "4.6", features = ["derive", "env"] }
 quinn = "0.11"
 rcgen = "0.14"

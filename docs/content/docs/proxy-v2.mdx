@@ -1,0 +1,11 @@
+---
+title: PROXY protocol v2
+description: Preserve the original source and destination addresses through the tunnel with PROXY protocol v2 headers.
+---
+
+A forwarded connection normally loses the original source address: the local service sees the client host as its peer. Wormhole can carry the original source and destination addresses through the tunnel with the [PROXY protocol version 2](https://www.haproxy.org/download/1.8/doc/proxy-protocol.txt), which prepends a small binary header to a stream or a datagram. Both options are off by default and are independent:
+
+- `server --accept-proxy-v2` makes every published listener expect a PROXY v2 header. Each TCP connection must start with one, and each UDP datagram must carry one ahead of its payload. The server waits at most five seconds for a complete header at the start of a TCP connection. The header is stripped and never reaches the client; the endpoints it advertises replace the real connection endpoints for forwarding, except that a LOCAL or unspecified header keeps the real endpoints. A connection or datagram with a missing or invalid header is dropped. Enable this only when the published ports are reachable through a trusted proxy that sends PROXY v2 headers (for example a load balancer in front of the relay server), because any caller who can connect to a published port can then claim any source address.
+- `client --send-proxy-v2` makes the client write a fresh PROXY v2 header to the local service ahead of each forwarded connection's payload: ahead of the byte stream for TCP, and ahead of every datagram for UDP. The header names the endpoints the relay server recorded (advertised ones when `--accept-proxy-v2` supplied them, the real ones otherwise). Enable this only when the local service is configured to consume the header; otherwise the header bytes corrupt its input.
+
+Headers the client generates carry no TLV vectors. Headers the server accepts may carry TLV vectors: their framing is validated, a CRC32C vector is verified when present, and the vectors are then discarded rather than forwarded. Version 1 (text) headers are not supported.

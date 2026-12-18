@@ -121,6 +121,35 @@ fn spawn_tcp_echo() -> u16 {
     port
 }
 
+/// TCP service that echoes back everything it received, once the
+/// received bytes end with `hello`.
+fn spawn_tcp_capture_echo() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            std::thread::spawn(move || {
+                let mut received = Vec::new();
+                let mut buf = vec![0u8; 4096];
+                loop {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            received.extend_from_slice(&buf[..n]);
+                            if received.ends_with(b"hello") {
+                                let _ = stream.write_all(&received);
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
 fn spawn_udp_echo() -> u16 {
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     let port = socket.local_addr().unwrap().port();
@@ -376,4 +405,82 @@ fn cli_end_to_end_with_cert_store() {
         );
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+#[test]
+fn cli_proxy_v2_end_to_end() {
+    use wormhole_core::proxy_protocol::{Transport, encode_v2_header, parse_v2_header};
+
+    let proxy_store = temp_store("proxyv2");
+    let transport_port = free_udp_port();
+    let tcp_listen = free_tcp_port();
+    let tcp_target = spawn_tcp_capture_echo();
+    let relay_addr = format!("127.0.0.1:{transport_port}");
+
+    // Both sides share the explicit cert store: the server
+    // provisions it and enables token auth, and the client waits
+    // for the store token and CA instead of starting tokenless.
+    let _server = spawn_in(
+        &[
+            "server".to_string(),
+            "--transport-bind".to_string(),
+            relay_addr.clone(),
+            "--accept-proxy-v2".to_string(),
+        ],
+        None,
+        Some(&proxy_store.0),
+        Some(&proxy_store.0),
+    );
+    let _client = spawn_in(
+        &[
+            "client".to_string(),
+            "--relay-addr".to_string(),
+            relay_addr,
+            "--send-proxy-v2".to_string(),
+            "-p".to_string(),
+            format!("{tcp_listen}:127.0.0.1:{tcp_target}"),
+        ],
+        None,
+        Some(&proxy_store.0),
+        Some(&proxy_store.0),
+    );
+
+    // The caller claims endpoints from a documentation range. The
+    // local service must receive a fresh PROXY v2 header naming the
+    // claimed endpoints, ahead of the payload.
+    let claimed_source: SocketAddr = "203.0.113.9:40000".parse().unwrap();
+    let claimed_destination: SocketAddr = "192.0.2.5:8080".parse().unwrap();
+    let mut wire = encode_v2_header(claimed_source, claimed_destination, Transport::Stream);
+    wire.extend_from_slice(b"hello");
+
+    let published: SocketAddr = format!("127.0.0.1:{tcp_listen}").parse().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut received = Vec::new();
+    while received.is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "PROXY v2 header never reached the local service"
+        );
+        if let Ok(mut stream) = TcpStream::connect(published) {
+            stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+            if stream.write_all(&wire).is_ok() {
+                let mut buf = vec![0u8; 4096];
+                while !received.ends_with(b"hello") {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => received.extend_from_slice(&buf[..n]),
+                    }
+                }
+                if !received.ends_with(b"hello") {
+                    received.clear();
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let (parsed, consumed) = parse_v2_header(&received).unwrap();
+    assert_eq!(parsed.source, Some(claimed_source));
+    assert_eq!(parsed.destination, Some(claimed_destination));
+    assert_eq!(&received[consumed..], b"hello");
 }

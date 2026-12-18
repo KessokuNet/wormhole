@@ -263,3 +263,8 @@ See [Deploying: systemd](/docs/deploying/systemd).
   the cert dir.
 - Mint the token after choosing ports: the token stores the exact
   rules it authorizes, in canonical form.
+- `server --accept-proxy-v2` requires every published-port
+  connection to start with a PROXY v2 header from a trusted proxy in
+  front of the server. `client --send-proxy-v2` writes a PROXY v2
+  header ahead of each forwarded connection to a local service that
+  expects one. See [PROXY protocol v2](/docs/proxy-v2).

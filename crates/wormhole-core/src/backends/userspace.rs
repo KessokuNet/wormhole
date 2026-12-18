@@ -28,8 +28,9 @@ use crate::crypto::{TokenConfig, verify_token};
 use crate::error::{Error, Result};
 use crate::protocol::{
     MAX_LINE_LEN, decode_datagram, encode_auth_line, encode_bind_result, encode_datagram,
-    parse_auth_line, parse_bind_result, read_line,
+    encode_stream_header, parse_auth_line, parse_bind_result, parse_stream_header, read_line,
 };
+use crate::proxy_protocol::{self, Transport as ProxyTransport};
 use crate::publish::{DEFAULT_LISTEN_IP, Protocol, Publish, PublishError};
 use crate::quic;
 
@@ -192,6 +193,7 @@ impl ForwardingBackendTrait for QuicUserspaceBackend {
         endpoint: Endpoint,
         auth: Option<TokenConfig>,
         default_listen_ip: Option<IpAddr>,
+        accept_proxy_v2: bool,
     ) -> Result<()> {
         while let Some(incoming) = endpoint.accept().await {
             let connection = match incoming.await {
@@ -204,7 +206,8 @@ impl ForwardingBackendTrait for QuicUserspaceBackend {
             let auth = auth.clone();
             tokio::spawn(async move {
                 if let Err(error) =
-                    handle_server_connection(connection, auth, default_listen_ip).await
+                    handle_server_connection(connection, auth, default_listen_ip, accept_proxy_v2)
+                        .await
                 {
                     debug!(%error, "relay connection ended");
                 }
@@ -226,10 +229,19 @@ impl ForwardingBackendTrait for QuicUserspaceBackend {
         relay_addr: String,
         token: Option<String>,
         rules: Vec<Publish>,
+        send_proxy_v2: bool,
     ) -> Result<()> {
         let mut failures: u32 = 0;
         loop {
-            match connect_once(&endpoint, &relay_addr, token.as_deref(), &rules).await {
+            match connect_once(
+                &endpoint,
+                &relay_addr,
+                token.as_deref(),
+                &rules,
+                send_proxy_v2,
+            )
+            .await
+            {
                 Ok(()) => {
                     failures = 0;
                     let delay = reconnect_backoff(failures);
@@ -257,6 +269,7 @@ async fn connect_once(
     relay_addr: &str,
     token: Option<&str>,
     rules: &[Publish],
+    send_proxy_v2: bool,
 ) -> Result<()> {
     let (addr, server_name) = quic::resolve_relay_addr(relay_addr).await?;
     let connection = endpoint.connect(addr, &server_name)?.await?;
@@ -272,8 +285,16 @@ async fn connect_once(
 
     let rules = Arc::new(rules.to_vec());
     let tasks = vec![
-        tokio::spawn(run_client_streams(connection.clone(), Arc::clone(&rules))),
-        tokio::spawn(run_client_datagrams(connection.clone(), Arc::clone(&rules))),
+        tokio::spawn(run_client_streams(
+            connection.clone(),
+            Arc::clone(&rules),
+            send_proxy_v2,
+        )),
+        tokio::spawn(run_client_datagrams(
+            connection.clone(),
+            Arc::clone(&rules),
+            send_proxy_v2,
+        )),
     ];
 
     connection.closed().await;
@@ -391,8 +412,10 @@ fn trim_trailing_cr(line: &mut Vec<u8>) {
 }
 
 /// Accept forwarded TCP streams from the relay server, dial each rule's
-/// target, and copy bytes in both directions.
-async fn run_client_streams(connection: Connection, rules: Arc<Vec<Publish>>) {
+/// target, and copy bytes in both directions. With `send_proxy_v2`, a
+/// PROXY v2 header describing the original endpoints is written to the
+/// target before any forwarded payload.
+async fn run_client_streams(connection: Connection, rules: Arc<Vec<Publish>>, send_proxy_v2: bool) {
     loop {
         let (send, mut recv) = match connection.accept_bi().await {
             Ok(streams) => streams,
@@ -407,9 +430,9 @@ async fn run_client_streams(connection: Connection, rules: Arc<Vec<Publish>>) {
                     return;
                 }
             };
-            let rule_id: u32 = match header.trim().parse() {
-                Ok(rule_id) => rule_id,
-                Err(_) => {
+            let (rule_id, peer) = match parse_stream_header(header.trim()) {
+                Some(parsed) => parsed,
+                None => {
                     warn!(header = %header, "stream header is not a rule id");
                     return;
                 }
@@ -422,7 +445,7 @@ async fn run_client_streams(connection: Connection, rules: Arc<Vec<Publish>>) {
                 warn!(rule_id, "stream opened for a UDP rule");
                 return;
             }
-            let target = match TcpStream::connect(rule.target()).await {
+            let mut target = match TcpStream::connect(rule.target()).await {
                 Ok(target) => target,
                 Err(error) => {
                     warn!(rule = %rule, %error, "failed to dial local service");
@@ -432,6 +455,27 @@ async fn run_client_streams(connection: Connection, rules: Arc<Vec<Publish>>) {
             // Forwarded data is already packetized for QUIC; Nagle on
             // the local socket only adds delay.
             let _ = target.set_nodelay(true);
+            if send_proxy_v2 {
+                match peer {
+                    Some((source, destination)) => {
+                        let header = proxy_protocol::encode_v2_header(
+                            source,
+                            destination,
+                            ProxyTransport::Stream,
+                        );
+                        if let Err(error) = target.write_all(&header).await {
+                            debug!(rule_id, %error, "failed to write PROXY v2 header to local service");
+                            return;
+                        }
+                    }
+                    None => {
+                        debug!(
+                            rule_id,
+                            "no peer endpoints in stream header, skipping PROXY v2 header"
+                        );
+                    }
+                }
+            }
             if let Err(error) = forward_tcp(rule_id, target, send, recv, first_chunk).await {
                 debug!(rule_id, %error, "forwarded TCP stream ended");
             }
@@ -443,12 +487,19 @@ async fn run_client_streams(connection: Connection, rules: Arc<Vec<Publish>>) {
 /// kept alive by traffic in either direction.
 struct ClientFlow {
     socket: Arc<UdpSocket>,
+    peer: Option<(SocketAddr, SocketAddr)>,
     last_seen: Instant,
 }
 
 /// Receive forwarded UDP datagrams from the relay server, route each to
-/// the socket for its flow, and create flows on first sight.
-async fn run_client_datagrams(connection: Connection, rules: Arc<Vec<Publish>>) {
+/// the socket for its flow, and create flows on first sight. With
+/// `send_proxy_v2`, each datagram sent to a local service is preceded
+/// by a PROXY v2 header for its flow.
+async fn run_client_datagrams(
+    connection: Connection,
+    rules: Arc<Vec<Publish>>,
+    send_proxy_v2: bool,
+) {
     let flows: Arc<Mutex<HashMap<u32, ClientFlow>>> = Arc::new(Mutex::new(HashMap::new()));
     // Resolved target per rule, filled on first flow for that rule.
     // Resolving per flow put DNS on the first-datagram path every time.
@@ -459,13 +510,17 @@ async fn run_client_datagrams(connection: Connection, rules: Arc<Vec<Publish>>) 
             Ok(data) => data,
             Err(_) => break,
         };
-        let Some((rule_id, flow_id, payload)) = decode_datagram(&data) else {
+        let Some(datagram) = decode_datagram(&data) else {
             trace!(
                 len = data.len(),
                 "dropping datagram shorter than the header"
             );
             continue;
         };
+        let rule_id = datagram.rule_id;
+        let flow_id = datagram.flow_id;
+        let peer = datagram.peer;
+        let payload = datagram.payload;
         trace!(
             rule_id,
             flow_id,
@@ -481,10 +536,16 @@ async fn run_client_datagrams(connection: Connection, rules: Arc<Vec<Publish>>) 
             continue;
         }
 
+        let mut effective_peer = peer;
         let socket = {
             let mut flows = flows.lock().expect("client flow lock poisoned");
             if let Some(flow) = flows.get_mut(&flow_id) {
                 flow.last_seen = Instant::now();
+                if effective_peer.is_some() {
+                    flow.peer = effective_peer;
+                } else {
+                    effective_peer = flow.peer;
+                }
                 Some(Arc::clone(&flow.socket))
             } else {
                 None
@@ -519,6 +580,7 @@ async fn run_client_datagrams(connection: Connection, rules: Arc<Vec<Publish>>) 
                     flow_id,
                     ClientFlow {
                         socket: Arc::clone(&socket),
+                        peer: effective_peer,
                         last_seen: Instant::now(),
                     },
                 );
@@ -534,11 +596,22 @@ async fn run_client_datagrams(connection: Connection, rules: Arc<Vec<Publish>>) 
             }
         };
 
+        let proxied: Vec<u8>;
+        let payload_to_send: &[u8] = match (send_proxy_v2, effective_peer) {
+            (true, Some((source, destination))) => {
+                let mut buf =
+                    proxy_protocol::encode_v2_header(source, destination, ProxyTransport::Datagram);
+                buf.extend_from_slice(payload);
+                proxied = buf;
+                &proxied
+            }
+            _ => payload,
+        };
         // Fast path: most sends complete without parking the task.
-        let sent = match socket.try_send(payload) {
+        let sent = match socket.try_send(payload_to_send) {
             Ok(_) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                socket.send(payload).await.map(|_| ())
+                socket.send(payload_to_send).await.map(|_| ())
             }
             Err(error) => Err(error),
         };
@@ -581,7 +654,9 @@ fn spawn_client_udp_replies(
                         len = n,
                         "returning datagram to relay server"
                     );
-                    let data = encode_datagram(rule_id, flow_id, &buf[..n]);
+                    // Replies carry no endpoint block: the flow id
+                    // already identifies the flow on the relay server.
+                    let data = encode_datagram(rule_id, flow_id, None, &buf[..n]);
                     if data.len() > max_len {
                         max_len = connection
                             .max_datagram_size()
@@ -667,47 +742,74 @@ async fn connect_udp_target(target: SocketAddr) -> std::io::Result<UdpSocket> {
     Ok(socket)
 }
 
+/// One server-side UDP flow. `source` is the real return address;
+/// `peer` and `destination` are the endpoints advertised through the
+/// tunnel, which differ from `source` when a PROXY v2 header named
+/// them.
+struct ServerFlow {
+    rule_id: u32,
+    source: SocketAddr,
+    peer: SocketAddr,
+    destination: SocketAddr,
+    last_seen: Instant,
+}
+
 /// Server-side UDP flow tables for one client connection.
 #[derive(Default)]
 struct ServerUdpState {
     /// `(rule_id, source)` -> flow id
     by_source: HashMap<(u32, SocketAddr), u32>,
-    /// flow id -> `(rule_id, source, last_seen)`
-    by_flow: HashMap<u32, (u32, SocketAddr, Instant)>,
+    by_flow: HashMap<u32, ServerFlow>,
     next_flow: u32,
 }
 
 impl ServerUdpState {
-    fn flow_for(&mut self, rule_id: u32, source: SocketAddr) -> u32 {
+    fn flow_for(
+        &mut self,
+        rule_id: u32,
+        source: SocketAddr,
+        peer: SocketAddr,
+        destination: SocketAddr,
+    ) -> u32 {
         if let Some(flow_id) = self.by_source.get(&(rule_id, source)) {
-            if let Some((_, _, last_seen)) = self.by_flow.get_mut(flow_id) {
-                *last_seen = Instant::now();
+            if let Some(flow) = self.by_flow.get_mut(flow_id) {
+                flow.last_seen = Instant::now();
+                flow.peer = peer;
+                flow.destination = destination;
             }
             return *flow_id;
         }
         self.next_flow = self.next_flow.wrapping_add(1).max(1);
         let flow_id = self.next_flow;
         self.by_source.insert((rule_id, source), flow_id);
-        self.by_flow
-            .insert(flow_id, (rule_id, source, Instant::now()));
+        self.by_flow.insert(
+            flow_id,
+            ServerFlow {
+                rule_id,
+                source,
+                peer,
+                destination,
+                last_seen: Instant::now(),
+            },
+        );
         flow_id
     }
 
     fn source_for(&mut self, flow_id: u32) -> Option<(u32, SocketAddr)> {
-        let (rule_id, source, last_seen) = self.by_flow.get_mut(&flow_id)?;
-        *last_seen = Instant::now();
-        Some((*rule_id, *source))
+        let flow = self.by_flow.get_mut(&flow_id)?;
+        flow.last_seen = Instant::now();
+        Some((flow.rule_id, flow.source))
     }
 
     fn prune(&mut self) {
         let now = Instant::now();
         self.by_flow
-            .retain(|_, (_, _, last_seen)| now.duration_since(*last_seen) < FLOW_IDLE_TIMEOUT);
+            .retain(|_, flow| now.duration_since(flow.last_seen) < FLOW_IDLE_TIMEOUT);
         // Rebuild the reverse index from the flows that survived.
         self.by_source = self
             .by_flow
             .iter()
-            .map(|(flow_id, (rule_id, source, _))| ((*rule_id, *source), *flow_id))
+            .map(|(flow_id, flow)| ((flow.rule_id, flow.source), *flow_id))
             .collect();
     }
 }
@@ -720,6 +822,7 @@ async fn handle_server_connection(
     connection: Connection,
     auth: Option<TokenConfig>,
     default_listen_ip: Option<IpAddr>,
+    accept_proxy_v2: bool,
 ) -> Result<()> {
     let remote = connection.remote_address();
     let (mut send, recv) = connection.accept_bi().await?;
@@ -852,6 +955,7 @@ async fn handle_server_connection(
                     rule_id,
                     Arc::clone(&udp_state),
                     &mut udp_sockets,
+                    accept_proxy_v2,
                 ));
                 adverts.push(advert.clone());
                 info!(rule_id, subject = %subject_label, advert = %advert, %protocol, listen = %listen, "listener bound");
@@ -909,15 +1013,23 @@ impl BoundRule {
         rule_id: u32,
         udp_state: Arc<Mutex<ServerUdpState>>,
         udp_sockets: &mut HashMap<u32, Arc<UdpSocket>>,
+        accept_proxy_v2: bool,
     ) -> tokio::task::JoinHandle<()> {
         match self {
-            BoundRule::Tcp(listener) => {
-                tokio::spawn(run_server_tcp_accepts(connection, rule_id, listener))
-            }
+            BoundRule::Tcp(listener) => tokio::spawn(run_server_tcp_accepts(
+                connection,
+                rule_id,
+                listener,
+                accept_proxy_v2,
+            )),
             BoundRule::Udp(socket) => {
                 udp_sockets.insert(rule_id, Arc::clone(&socket));
                 tokio::spawn(run_server_udp_socket(
-                    connection, udp_state, rule_id, socket,
+                    connection,
+                    udp_state,
+                    rule_id,
+                    socket,
+                    accept_proxy_v2,
                 ))
             }
         }
@@ -958,9 +1070,14 @@ fn bind_error(error: &std::io::Error, listen_port: u16) -> String {
     }
 }
 
-async fn run_server_tcp_accepts(connection: Connection, rule_id: u32, listener: Arc<TcpListener>) {
+async fn run_server_tcp_accepts(
+    connection: Connection,
+    rule_id: u32,
+    listener: Arc<TcpListener>,
+    accept_proxy_v2: bool,
+) {
     loop {
-        let (tcp, _) = match listener.accept().await {
+        let (mut tcp, peer) = match listener.accept().await {
             Ok(accepted) => accepted,
             Err(error) => {
                 warn!(rule_id, %error, "TCP accept failed");
@@ -970,10 +1087,34 @@ async fn run_server_tcp_accepts(connection: Connection, rule_id: u32, listener: 
         // Forwarded data is already packetized for QUIC; Nagle on the
         // local socket only adds delay.
         let _ = tcp.set_nodelay(true);
-        // Clone the connection handle for the spawned task so it can open a
+        let destination = tcp
+            .local_addr()
+            .unwrap_or_else(|_| listener.local_addr().unwrap());
         let connection = connection.clone();
         // Spawn a task to handle the TCP connection and forward it over QUIC.
         tokio::spawn(async move {
+            // With accept_proxy_v2, the connection must open with a
+            // PROXY v2 header. It is stripped here, and the advertised
+            // endpoints (when it names any) replace the real ones in
+            // the stream header sent to the client. An absent or
+            // invalid header drops the connection before any QUIC
+            // stream is opened.
+            let (source, destination) = if accept_proxy_v2 {
+                match proxy_protocol::read_v2_header(&mut tcp, proxy_protocol::HEADER_READ_TIMEOUT)
+                    .await
+                {
+                    Ok(parsed) => (
+                        parsed.source.unwrap_or(peer),
+                        parsed.destination.unwrap_or(destination),
+                    ),
+                    Err(error) => {
+                        debug!(rule_id, %peer, %error, "dropping connection without a valid PROXY v2 header");
+                        return;
+                    }
+                }
+            } else {
+                (peer, destination)
+            };
             let (mut send, recv) = match connection.open_bi().await {
                 Ok(streams) => streams,
                 Err(error) => {
@@ -981,11 +1122,8 @@ async fn run_server_tcp_accepts(connection: Connection, rule_id: u32, listener: 
                     return;
                 }
             };
-            if send
-                .write_chunk(Bytes::from(format!("{rule_id}\n")))
-                .await
-                .is_err()
-            {
+            let header = format!("{}\n", encode_stream_header(rule_id, source, destination));
+            if send.write_chunk(Bytes::from(header)).await.is_err() {
                 return;
             }
             if let Err(error) = forward_tcp(rule_id, tcp, send, recv, Bytes::new()).await {
@@ -996,13 +1134,18 @@ async fn run_server_tcp_accepts(connection: Connection, rule_id: u32, listener: 
 }
 
 /// Read one bound UDP socket, allocate flows per source address, and
-/// send datagrams to the client.
+/// send datagrams to the client. With `accept_proxy_v2`, each
+/// datagram must carry a PROXY v2 header; it is stripped, and the
+/// advertised endpoints go through the tunnel while replies still
+/// return to the real source address.
 async fn run_server_udp_socket(
     connection: Connection,
     state: Arc<Mutex<ServerUdpState>>,
     rule_id: u32,
     socket: Arc<UdpSocket>,
+    accept_proxy_v2: bool,
 ) {
+    let local_addr = socket.local_addr().unwrap();
     let mut buf = vec![0u8; 65535];
     // One reusable prune timer instead of a fresh timeout per recv.
     let prune_timer = tokio::time::sleep(Duration::from_secs(5));
@@ -1019,12 +1162,28 @@ async fn run_server_udp_socket(
                         break;
                     }
                 };
+                let (peer, destination, payload): (SocketAddr, SocketAddr, &[u8]) =
+                    if accept_proxy_v2 {
+                        match proxy_protocol::parse_v2_header(&buf[..n]) {
+                            Ok((parsed, consumed)) => (
+                                parsed.source.unwrap_or(source),
+                                parsed.destination.unwrap_or(local_addr),
+                                &buf[consumed..n],
+                            ),
+                            Err(error) => {
+                                debug!(rule_id, %source, %error, "dropping datagram without a valid PROXY v2 header");
+                                continue;
+                            }
+                        }
+                    } else {
+                        (source, local_addr, &buf[..n])
+                    };
                 let flow_id = {
                     let mut state = state.lock().expect("server flow lock poisoned");
-                    state.flow_for(rule_id, source)
+                    state.flow_for(rule_id, source, peer, destination)
                 };
-                trace!(rule_id, flow_id, %source, len = n, "forwarding datagram to client");
-                let data = encode_datagram(rule_id, flow_id, &buf[..n]);
+                trace!(rule_id, flow_id, %source, %peer, len = payload.len(), "forwarding datagram to client");
+                let data = encode_datagram(rule_id, flow_id, Some((peer, destination)), payload);
                 if data.len() > max_len {
                     max_len = connection
                         .max_datagram_size()
@@ -1060,13 +1219,15 @@ async fn run_server_datagrams(
             Ok(data) => data,
             Err(_) => break,
         };
-        let Some((_, flow_id, payload)) = decode_datagram(&data) else {
+        let Some(datagram) = decode_datagram(&data) else {
             trace!(
                 len = data.len(),
                 "dropping datagram shorter than the header"
             );
             continue;
         };
+        let flow_id = datagram.flow_id;
+        let payload = datagram.payload;
         let resolved = {
             let mut state = state.lock().expect("server flow lock poisoned");
             state.source_for(flow_id)
@@ -1150,6 +1311,35 @@ mod tests {
         port
     }
 
+    /// TCP service that echoes back everything it received, once the
+    /// received bytes end with `hello`. Lets a test capture any PROXY
+    /// header prepended by the client.
+    async fn spawn_tcp_capture_echo() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut received = Vec::new();
+                    let mut buf = vec![0u8; 4096];
+                    loop {
+                        match socket.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                received.extend_from_slice(&buf[..n]);
+                                if received.ends_with(b"hello") {
+                                    let _ = socket.write_all(&received).await;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        port
+    }
+
     async fn spawn_udp_echo() -> u16 {
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let port = socket.local_addr().unwrap().port();
@@ -1160,6 +1350,70 @@ mod tests {
             }
         });
         port
+    }
+
+    async fn spawn_proxy_pair(
+        accept_proxy_v2: bool,
+        send_proxy_v2: bool,
+        rules: Vec<Publish>,
+    ) -> (
+        tokio::task::JoinHandle<Result<()>>,
+        tokio::task::JoinHandle<Result<()>>,
+    ) {
+        let identity = crate::crypto::generate_self_signed().unwrap();
+        let server_endpoint =
+            quic::server_endpoint("127.0.0.1:0".parse().unwrap(), &identity).unwrap();
+        let transport_addr = server_endpoint.local_addr().unwrap();
+        let server_task = tokio::spawn(
+            crate::backends::ForwardingBackend::QuicUserspace(QuicUserspaceBackend).run_server(
+                server_endpoint,
+                None,
+                None,
+                accept_proxy_v2,
+            ),
+        );
+        let client_endpoint = quic::client_endpoint("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let client_task = tokio::spawn(
+            crate::backends::ForwardingBackend::QuicUserspace(QuicUserspaceBackend).run_client(
+                client_endpoint,
+                transport_addr.to_string(),
+                None,
+                rules,
+                send_proxy_v2,
+            ),
+        );
+        (server_task, client_task)
+    }
+
+    /// Connect to a published TCP port, send `wire`, and read the
+    /// capture echo. Retries until the listener is bound. Returns the
+    /// external socket's local address and the echoed bytes.
+    async fn tcp_capture_round_trip(published: SocketAddr, wire: &[u8]) -> (SocketAddr, Vec<u8>) {
+        for _ in 0..50 {
+            if let Ok(mut stream) = TcpStream::connect(published).await {
+                let source = stream.local_addr().unwrap();
+                if stream.write_all(wire).await.is_ok() {
+                    let read = async {
+                        let mut received = Vec::new();
+                        let mut buf = vec![0u8; 4096];
+                        while !received.ends_with(b"hello") {
+                            match stream.read(&mut buf).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => received.extend_from_slice(&buf[..n]),
+                            }
+                        }
+                        received
+                    };
+                    if let Ok(received) = tokio::time::timeout(Duration::from_secs(2), read).await
+                        && received.ends_with(b"hello")
+                    {
+                        return (source, received);
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("no capture echo received from {published}");
     }
 
     #[tokio::test]
@@ -1179,6 +1433,7 @@ mod tests {
                 server_endpoint,
                 None,
                 None,
+                false,
             ),
         );
 
@@ -1193,6 +1448,7 @@ mod tests {
                     publish(tcp_listen, tcp_target, Protocol::Tcp),
                     publish(udp_listen, udp_target, Protocol::Udp),
                 ],
+                false,
             ),
         );
 
@@ -1231,6 +1487,146 @@ mod tests {
             }
         }
         assert_eq!(&echoed, b"ping-udp");
+
+        client_task.abort();
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn proxy_v2_send_prepends_header_for_tcp() {
+        let tcp_listen = free_tcp_port().await;
+        let tcp_target = spawn_tcp_capture_echo().await;
+        let (server_task, client_task) = spawn_proxy_pair(
+            false,
+            true,
+            vec![publish(tcp_listen, tcp_target, Protocol::Tcp)],
+        )
+        .await;
+
+        let published: SocketAddr = format!("127.0.0.1:{tcp_listen}").parse().unwrap();
+        let (source, received) = tcp_capture_round_trip(published, b"hello").await;
+        let (parsed, consumed) = proxy_protocol::parse_v2_header(&received).unwrap();
+        assert_eq!(parsed.source, Some(source));
+        assert_eq!(parsed.destination, Some(published));
+        assert_eq!(parsed.transport, Some(ProxyTransport::Stream));
+        assert_eq!(&received[consumed..], b"hello");
+
+        client_task.abort();
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn proxy_v2_accepted_header_reaches_local_service() {
+        let tcp_listen = free_tcp_port().await;
+        let tcp_target = spawn_tcp_capture_echo().await;
+        let (server_task, client_task) = spawn_proxy_pair(
+            true,
+            true,
+            vec![publish(tcp_listen, tcp_target, Protocol::Tcp)],
+        )
+        .await;
+
+        // The external caller claims endpoints from a documentation
+        // range. The local service must see those, not the real
+        // loopback endpoints, and must not see the first header at all.
+        let claimed_source: SocketAddr = "203.0.113.9:40000".parse().unwrap();
+        let claimed_destination: SocketAddr = "192.0.2.5:8080".parse().unwrap();
+        let mut wire = proxy_protocol::encode_v2_header(
+            claimed_source,
+            claimed_destination,
+            ProxyTransport::Stream,
+        );
+        wire.extend_from_slice(b"hello");
+
+        let published: SocketAddr = format!("127.0.0.1:{tcp_listen}").parse().unwrap();
+        let (_, received) = tcp_capture_round_trip(published, &wire).await;
+        let (parsed, consumed) = proxy_protocol::parse_v2_header(&received).unwrap();
+        assert_eq!(parsed.source, Some(claimed_source));
+        assert_eq!(parsed.destination, Some(claimed_destination));
+        assert_eq!(&received[consumed..], b"hello");
+
+        client_task.abort();
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn proxy_v2_send_prepends_header_for_udp() {
+        let udp_listen = free_udp_port().await;
+        let udp_target = spawn_udp_echo().await;
+        let (server_task, client_task) = spawn_proxy_pair(
+            false,
+            true,
+            vec![publish(udp_listen, udp_target, Protocol::Udp)],
+        )
+        .await;
+
+        let published: SocketAddr = format!("127.0.0.1:{udp_listen}").parse().unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let source = client.local_addr().unwrap();
+        let mut received = Vec::new();
+        for _ in 0..50 {
+            client.send_to(b"ping-udp", published).await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            if let Ok(Ok(n)) =
+                tokio::time::timeout(Duration::from_millis(200), client.recv(&mut buf)).await
+            {
+                received = buf[..n].to_vec();
+                break;
+            }
+        }
+        assert!(!received.is_empty(), "no UDP echo received");
+        let (parsed, consumed) = proxy_protocol::parse_v2_header(&received).unwrap();
+        assert_eq!(parsed.source, Some(source));
+        assert_eq!(parsed.destination, Some(published));
+        assert_eq!(parsed.transport, Some(ProxyTransport::Datagram));
+        assert_eq!(&received[consumed..], b"ping-udp");
+
+        client_task.abort();
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn proxy_v2_accepted_udp_header_reaches_local_service() {
+        let udp_listen = free_udp_port().await;
+        let udp_target = spawn_udp_echo().await;
+        let (server_task, client_task) = spawn_proxy_pair(
+            true,
+            true,
+            vec![publish(udp_listen, udp_target, Protocol::Udp)],
+        )
+        .await;
+
+        let claimed_source: SocketAddr = "203.0.113.9:40000".parse().unwrap();
+        let claimed_destination: SocketAddr = "192.0.2.5:8080".parse().unwrap();
+        let mut wire = proxy_protocol::encode_v2_header(
+            claimed_source,
+            claimed_destination,
+            ProxyTransport::Datagram,
+        );
+        wire.extend_from_slice(b"ping-udp");
+
+        let published: SocketAddr = format!("127.0.0.1:{udp_listen}").parse().unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut received = Vec::new();
+        for _ in 0..50 {
+            client.send_to(&wire, published).await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            if let Ok(Ok(n)) =
+                tokio::time::timeout(Duration::from_millis(200), client.recv(&mut buf)).await
+            {
+                received = buf[..n].to_vec();
+                break;
+            }
+        }
+        assert!(!received.is_empty(), "no UDP echo received");
+        // The UDP echo service returns what it received, so this parse
+        // sees the header the client sent to it. The claimed endpoints
+        // prove the server stripped the first header and forwarded
+        // the claimed endpoints through the tunnel.
+        let (parsed, consumed) = proxy_protocol::parse_v2_header(&received).unwrap();
+        assert_eq!(parsed.source, Some(claimed_source));
+        assert_eq!(parsed.destination, Some(claimed_destination));
+        assert_eq!(&received[consumed..], b"ping-udp");
 
         client_task.abort();
         server_task.abort();
@@ -1286,6 +1682,7 @@ mod tests {
                 server_endpoint,
                 Some(auth),
                 None,
+                false,
             ),
         );
 
@@ -1296,6 +1693,7 @@ mod tests {
                 transport_addr.to_string(),
                 Some(token),
                 rules,
+                false,
             ),
         );
 
@@ -1367,6 +1765,7 @@ mod tests {
                 server_endpoint,
                 None,
                 Some("127.0.0.1".parse().unwrap()),
+                false,
             ),
         );
 
@@ -1377,6 +1776,7 @@ mod tests {
                 transport_addr.to_string(),
                 None,
                 vec![rule],
+                false,
             ),
         );
 
@@ -1427,8 +1827,8 @@ mod tests {
     fn server_flow_prune_expires_idle_flows() {
         let mut state = ServerUdpState::default();
         let source: SocketAddr = "127.0.0.1:4000".parse().unwrap();
-        let flow_id = state.flow_for(1, source);
-        state.by_flow.get_mut(&flow_id).unwrap().2 =
+        let flow_id = state.flow_for(1, source, source, source);
+        state.by_flow.get_mut(&flow_id).unwrap().last_seen =
             Instant::now() - FLOW_IDLE_TIMEOUT - Duration::from_secs(1);
         state.prune();
         assert!(state.by_flow.is_empty());

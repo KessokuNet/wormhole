@@ -22,6 +22,7 @@ const TOKEN_ISSUER_ENV: &str = "WORMHOLE_TOKEN_ISSUER";
 const TOKEN_AUDIENCE_ENV: &str = "WORMHOLE_TOKEN_AUDIENCE";
 const DEFAULT_LISTEN_IP_ENV: &str = "WORMHOLE_DEFAULT_LISTEN_IP";
 const TLS_HOSTNAME_ENV: &str = "WORMHOLE_TLS_HOSTNAME";
+const ACCEPT_PROXY_V2_ENV: &str = "WORMHOLE_ACCEPT_PROXY_V2";
 
 #[derive(Debug, Args)]
 pub struct ServerArgs {
@@ -123,6 +124,18 @@ pub struct ServerArgs {
     /// instead. Rules that name a listen IP explicitly are unaffected.
     #[arg(env = DEFAULT_LISTEN_IP_ENV, long = "default-listen-ip", value_name = "IP")]
     default_listen_ip: Option<IpAddr>,
+    /// Accept PROXY protocol v2 headers on published ports
+    ///
+    /// Each TCP connection to a published port must then start with a
+    /// PROXY v2 header, and each UDP datagram must carry one. The
+    /// header is stripped, and the endpoints it advertises replace
+    /// the real connection endpoints when the connection is forwarded.
+    /// Enable this only when a trusted proxy that sends PROXY v2
+    /// headers (such as a load balancer) is the only path to the
+    /// published ports: anyone who can connect to a published port can
+    /// otherwise claim any source address.
+    #[arg(env = ACCEPT_PROXY_V2_ENV, long = "accept-proxy-v2")]
+    accept_proxy_v2: bool,
 }
 
 pub async fn run(args: ServerArgs) -> Result<()> {
@@ -138,6 +151,7 @@ pub async fn run(args: ServerArgs) -> Result<()> {
         token_issuer,
         token_audience,
         default_listen_ip,
+        accept_proxy_v2,
     } = args;
 
     let forwarding = ForwardingBackend::new(backend);
@@ -202,9 +216,16 @@ pub async fn run(args: ServerArgs) -> Result<()> {
         tracing::warn!("token authentication disabled: any client may publish any port");
         None
     };
+    if accept_proxy_v2 {
+        tracing::warn!(
+            "accepting PROXY v2 headers on published ports: any caller who can \
+             connect can claim any source address; enable this only behind a \
+             trusted proxy that sends the headers"
+        );
+    }
     let endpoint = quic::server_endpoint(transport_bind, &identity)?;
     tracing::info!(local_addr = %endpoint.local_addr()?, "QUIC transport endpoint ready");
-    let run = forwarding.run_server(endpoint.clone(), auth, default_listen_ip);
+    let run = forwarding.run_server(endpoint.clone(), auth, default_listen_ip, accept_proxy_v2);
     tokio::pin!(run);
     tokio::select! {
         result = &mut run => result?,

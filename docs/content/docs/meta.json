@@ -6,6 +6,7 @@
         "certificates",
         "authentication",
         "publish",
+        "proxy-v2",
         "deploying"
     ]
 }

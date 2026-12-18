@@ -18,6 +18,7 @@ impl ForwardingBackendTrait for XdpEbpfBackend {
         _endpoint: Endpoint,
         _auth: Option<TokenConfig>,
         _default_listen_ip: Option<IpAddr>,
+        _accept_proxy_v2: bool,
     ) -> Result<()> {
         unimplemented!("XDP/eBPF forwarding backend is not implemented")
     }
@@ -28,6 +29,7 @@ impl ForwardingBackendTrait for XdpEbpfBackend {
         _relay_addr: String,
         _token: Option<String>,
         _rules: Vec<Publish>,
+        _send_proxy_v2: bool,
     ) -> Result<()> {
         unimplemented!("XDP/eBPF forwarding backend is not implemented")
     }

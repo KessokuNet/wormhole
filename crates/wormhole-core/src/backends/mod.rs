@@ -62,22 +62,31 @@ impl FromStr for BackendKind {
 #[allow(async_fn_in_trait)]
 #[enum_dispatch]
 pub trait ForwardingBackendTrait {
-    /// Run the relay server until the endpoint closes.
+    /// Run the relay server until the endpoint closes. With
+    /// `accept_proxy_v2`, each connection to a published TCP listener
+    /// and each datagram on a published UDP listener must start with a
+    /// PROXY v2 header; the advertised endpoints replace the real
+    /// connection endpoints for forwarding.
     async fn run_server(
         self,
         endpoint: Endpoint,
         auth: Option<TokenConfig>,
         default_listen_ip: Option<IpAddr>,
+        accept_proxy_v2: bool,
     ) -> crate::error::Result<()>;
 
     /// Connect to a relay server and forward `rules` to their local
-    /// targets, reconnecting with backoff after failures.
+    /// targets, reconnecting with backoff after failures. With
+    /// `send_proxy_v2`, each forwarded TCP connection and UDP datagram
+    /// is preceded by a PROXY v2 header describing the original
+    /// endpoints.
     async fn run_client(
         self,
         endpoint: Endpoint,
         relay_addr: String,
         token: Option<String>,
         rules: Vec<Publish>,
+        send_proxy_v2: bool,
     ) -> crate::error::Result<()>;
 }
 
@@ -141,6 +150,9 @@ mod tests {
     async fn xdp_backend_forwards_to_unimplemented() {
         let backend = ForwardingBackend::new(BackendKind::XdpEbpf);
         let endpoint = crate::quic::client_endpoint("127.0.0.1:0".parse().unwrap(), None).unwrap();
-        backend.run_server(endpoint, None, None).await.unwrap();
+        backend
+            .run_server(endpoint, None, None, false)
+            .await
+            .unwrap();
     }
 }

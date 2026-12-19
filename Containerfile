@@ -16,6 +16,8 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
     *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
     esac \
     && rustup target add "$MUSL_TARGET" \
+    && target_var="$(echo "$MUSL_TARGET" | tr '-' '_')" \
+    && export "CC_${target_var}=musl-gcc" \
     && CARGO_PROFILE_RELEASE_STRIP=true \
     cargo build --release --locked --target "$MUSL_TARGET" -p wormhole \
     && cp "/src/target/$MUSL_TARGET/release/wormhole" /src/wormhole

@@ -238,63 +238,8 @@ python3 -m http.server 3000 --bind
 ```
 
 ## Run Node A as a systemd service
-On the bastion, install the binary and credentials in system
-locations and run the relay as a system service, so it restarts on
-failure and starts at boot:
 
-```sh
-# Built binary, from the repo root on a build machine:
-scp target/release/wormhole $relay_host:/tmp/wormhole
-ssh $relay_host sudo install -m 0755 /tmp/wormhole /usr/local/bin/wormhole
-
-# Cert store directory. The relay generates ca.crt/ca.key,
-# wormhole.crt/wormhole.key, token.key/token.pub and client.token
-# there on first run. For explicitly minted files instead, copy
-# wormhole.crt and token.pub here (and wormhole.key at mode 0600)
-# and set WORMHOLE_TLS_CERT/WORMHOLE_TLS_KEY/WORMHOLE_TOKEN_KEY
-# below.
-sudo install -d -o "$USER" -g "$USER" -m 0750 /etc/pki/wormhole
-```
-
-On SELinux hosts, files copied out of a home directory keep their
-home context, which system services cannot execute or read. Relabel
-after copying:
-
-```sh
-sudo restorecon -R /etc/pki/wormhole /usr/local/bin/wormhole
-```
-
-Server configuration lives in `/etc/sysconfig/wormhole`, which the
-unit loads through `EnvironmentFile`. The leading `-` makes the
-file optional: without it the server uses its built-in defaults.
-
-```sh
-WORMHOLE_TRANSPORT_BIND=0.0.0.0:4433
-WORMHOLE_CERT_DIR=/etc/pki/wormhole
-WORMHOLE_TLS_HOSTNAME=$relay_host
-WORMHOLE_DEFAULT_LISTEN_IP=0.0.0.0
-```
-
-Install the shipped unit from `contrib/wormhole.service` (adjust
-`User=` to the account that owns the credential files):
-
-```sh
-sudo install -m 0644 contrib/wormhole.service /etc/systemd/system/wormhole.service
-```
-
-Then enable it:
-
-```sh
-sudo systemctl daemon-reload
-sudo systemctl enable --now wormhole
-systemctl status wormhole
-sudo journalctl -u wormhole -f
-```
-
-Edit `/etc/sysconfig/wormhole` and run
-`sudo systemctl restart wormhole` to apply changes; every
-`wormhole server` flag has a `WORMHOLE_…` env var (see
-`wormhole server --help`).
+See [Deploying: systemd](/docs/deploying/systemd).
 
 ## Notes
 

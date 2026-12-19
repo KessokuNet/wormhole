@@ -1,0 +1,53 @@
+---
+title: "OCI (Docker/Podman)"
+description: "Run wormhole with the scratch container image: plain Docker or Podman commands, with or without Compose."
+---
+
+The `Containerfile` builds a fully static musl binary and ships it alone on scratch. The image runs unprivileged as uid/gid 65534.
+
+```sh
+docker build -t wormhole:local .
+# Podman: podman build -t wormhole:local .
+```
+
+## Without Compose
+
+Relay server with a cert-store volume (store mode):
+
+```sh
+docker volume create wormhole-certs
+docker run -d --name wormhole-relay \
+  -e WORMHOLE_CERT_DIR=/certs \
+  -e WORMHOLE_TLS_HOSTNAME=relay.example \
+  -e WORMHOLE_TRANSPORT_BIND=0.0.0.0:4433 \
+  -v wormhole-certs:/certs \
+  -p 4433:4433/udp \
+  wormhole:local server
+```
+
+Client next to your service, sharing the volume:
+
+```sh
+docker run -d --name wormhole-client \
+  -e WORMHOLE_CERT_DIR=/certs \
+  -e WORMHOLE_RELAY_ADDR=relay.example:4433 \
+  -v wormhole-certs:/certs \
+  wormhole:local client -p 8080:127.0.0.1:3000
+```
+
+On two machines, copy `ca.crt` and `client.token` from the relay volume to the client machine (never `ca.key` or `token.key`), and mount them at the client's cert dir. With explicit files instead of a store, mount the cert/key/token files and set `WORMHOLE_TLS_CERT`/`WORMHOLE_TLS_KEY`/`WORMHOLE_TOKEN_KEY` on the relay and `WORMHOLE_TLS_CA`/`WORMHOLE_TOKEN` on the client; see [Certificates](/docs/certificates) and [Authentication](/docs/authentication).
+
+Scratch has no writable working directory, so store mode needs `WORMHOLE_CERT_DIR` pointed at a mounted volume. On Podman, bind-mounted host files keep host permissions and SELinux labels: make sure the files are readable by uid 65534 and relabeled (`chcon -t container_file_t ...`).
+
+## With Compose
+
+`compose.example.yml` in the repo root runs the relay and a client as sidecars, with a `whoami` service behind the client:
+
+```sh
+docker compose -f compose.example.yml up --build
+# Podman: podman compose -f compose.example.yml up --build
+```
+
+Then visit `http://localhost:8080/` for the whoami response, proxied through the tunnel. The example ships with the no-authentication quickstart settings (ephemeral server certificate, unverified client) and `WORMHOLE_CERT_DIR` commented out. For store mode, uncomment the `volumes` lists and set `WORMHOLE_CERT_DIR=/certs` plus `WORMHOLE_TLS_HOSTNAME=relay` on the relay, and drop `WORMHOLE_INSECURE_SKIP_VERIFY` on the client. For explicit files, mount them under `./secrets` on the host and set the `WORMHOLE_TLS_*`/`WORMHOLE_TOKEN_KEY` vars as the comments in the file describe; `wormhole.env.example` lists the secret variables.
+
+Publishing a port below 1024 needs a rootful run (for example `--user root`) or a raised unprivileged port range.

@@ -5,6 +5,7 @@
         "quickstart",
         "certificates",
         "authentication",
-        "publish"
+        "publish",
+        "deploying"
     ]
 }

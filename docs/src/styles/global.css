@@ -166,6 +166,85 @@ html > body[data-scroll-locked] {
     }
 }
 
+/* Reusable landing-page patterns (see src/components/home.tsx).
+   Card and footnote styles live here so feature cards and their
+   tooltip references do not repeat the same utility incantation. */
+@layer components {
+    .card {
+        @apply rounded-xl border border-fd-border bg-fd-card p-5 text-left shadow-sm;
+    }
+
+    .card-title {
+        @apply font-mono text-base font-semibold text-fd-card-foreground;
+    }
+
+    .card-body {
+        @apply mt-2 leading-relaxed text-fd-muted-foreground;
+    }
+
+    .footnote-link {
+        @apply cursor-help text-fd-primary underline-offset-2 hover:underline focus-visible:ring-2 focus-visible:ring-fd-ring focus-visible:outline-none;
+    }
+
+    .tooltip-link {
+        @apply underline underline-offset-2 hover:opacity-80 focus-visible:ring-2 focus-visible:ring-fd-ring focus-visible:outline-none;
+    }
+
+    .cta-button {
+        @apply inline-flex items-center rounded-lg bg-fd-primary px-5 py-2.5 text-sm font-medium text-fd-primary-foreground transition-opacity hover:opacity-90 focus-visible:ring-2 focus-visible:ring-fd-ring focus-visible:outline-none;
+    }
+
+    .hero-title {
+        @apply text-center font-mono text-5xl leading-[1.15] font-semibold tracking-tight text-balance sm:text-6xl;
+    }
+
+    .tty-cursor {
+        @apply ml-[0.08em] -mr-[0.58em] inline-block h-[0.72em] w-[0.5em] align-baseline bg-current motion-safe:[animation:hero-cursor-blink_0.9s_step-end_infinite] motion-reduce:opacity-50;
+    }
+
+    .term-body {
+        @apply p-4 font-mono text-[12px] leading-relaxed break-words whitespace-pre-wrap text-[#d6deeb] sm:text-[13px];
+    }
+
+    .tooltip-code {
+        @apply rounded px-1.5 py-0.5 font-mono text-[0.9em] ring-1 ring-inset;
+        background-color: color-mix(in oklab, currentColor 10%, transparent);
+        --tw-ring-color: color-mix(in oklab, currentColor 20%, transparent);
+    }
+}
+
+/* Footnote tooltip surface. Unlayered on purpose: Tailwind v4
+   emits @utility definitions before built-in utilities and
+   @layer components below utilities, so neither beats the
+   vendored tooltip defaults (inline-flex, w-fit, bg-foreground).
+   Unlayered CSS outranks layered rules regardless of order.
+   Colors use the Fumadocs popover tokens, which flip with the
+   .dark class, so the bubble follows light/dark mode. The arrow
+   fill reads --footnote-tooltip-bg so it matches the surface in
+   both themes instead of the vendored bg-foreground. */
+.footnote-tooltip {
+    --footnote-tooltip-bg: var(--color-fd-popover);
+    display: block;
+    width: calc(var(--spacing) * 72);
+    max-width: calc(100vw - 2rem);
+    border-width: 1px;
+    border-style: solid;
+    border-color: var(--color-fd-border);
+    background-color: var(--footnote-tooltip-bg);
+    padding: calc(var(--spacing) * 2.5) calc(var(--spacing) * 3.5);
+    text-align: left;
+    line-height: var(--tw-leading, var(--text-base--line-height));
+    overflow-wrap: break-word;
+    white-space: normal;
+    color: var(--color-fd-popover-foreground);
+    text-transform: none;
+}
+
+.footnote-tooltip [data-slot="tooltip-arrow"],
+.footnote-tooltip svg {
+    fill: var(--footnote-tooltip-bg);
+}
+
 @layer base {
     * {
         @apply border-border outline-ring/50;

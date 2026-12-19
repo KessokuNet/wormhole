@@ -1,0 +1,7 @@
+---
+title: wormhole
+---
+
+Wormhole is an L4 reverse tunnel over QUIC, allowing clients behind NAT to advertise local services to a relay server.
+
+It uses QUIC datagrams for TCP and UDP traffic, multiplexing multiple streams over a single connection. The relay server can require client tokens (JWT, ML-DSA-65-signed; legacy Ed25519 tokens are accepted during key rotation) to authorize published ports.

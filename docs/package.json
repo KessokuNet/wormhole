@@ -10,7 +10,7 @@
   },
   "dependencies": {
     "@astrojs/react": "^7.1.9",
-    "@fontsource-variable/geist": "^5.3.1",
+    "@fontsource-variable/recursive": "^5.3.1",
     "@fumadocs/astro": "0.5.0",
     "astro": "^7.4.14",
     "class-variance-authority": "^0.7.1",

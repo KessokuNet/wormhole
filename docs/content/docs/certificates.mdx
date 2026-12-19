@@ -1,0 +1,98 @@
+---
+title: Certificates
+description: "TLS certificates for wormhole: the cert store, manual CA issuance, and trusting a self-signed server certificate."
+---
+
+### Cert store
+Given `--cert-dir $cert_dir` (or `WORMHOLE_CERT_DIR`, default the
+working directory), the relay server provisions its credentials
+there on first run:
+
+| File | Created by | Use |
+|---|---|---|
+| `ca.crt`, `ca.key` | server (`wormhole key generate-ca` equivalent) | Server certificate signing; client trust anchor |
+| `wormhole.crt`, `wormhole.key` | server, issued by the store CA | Relay `--tls-cert`/`--tls-key` equivalent |
+| `token.key`, `token.pub` | server | ML-DSA-65 token signing and verification |
+| `client.token` | server, minted with `token.key` | Client token authorizing every rule, no expiry |
+
+Existing files are reused as is and never overwritten, so a store
+directory can hold credentials created by hand with
+`key generate-ca`/`key generate` and `token keygen`, and the
+server completes any missing files. The server certificate names
+come from `--tls-hostname` (repeatable) plus loopback names for
+loopback binds; pass the public hostname the client dials, for
+example `--tls-hostname $relay_host`. A client sharing the store
+needs no flags: it trusts `ca.crt` and presents `client.token`
+unless `--tls-ca`/`--token` override them. Across machines, copy
+`ca.crt` and `client.token` only.
+
+### Certificates
+Create a CA once, then issue the relay server its certificate.
+The two commands are not alternatives; `generate` never creates
+a CA:
+
+| Command | Creates | Typical use |
+|---|---|---|
+| `key generate-ca` | CA certificate and key (`CA:TRUE`) | Signing server certificates; client trust anchor via `--tls-ca` |
+| `key generate` | Server (end-entity) certificate and key | Relay `--tls-cert`/`--tls-key`; self-signed by default, or signed by a CA with `--ca-cert`/`--ca-key` |
+
+```sh
+wormhole key generate-ca
+wormhole key generate --hostname 127.0.0.1 \
+    --ca-cert ca.crt --ca-key ca.key
+```
+
+The `--hostname` values become certificate names and must match the
+name or IP the client dials in `--relay-addr`. The default
+`localhost` name is only valid when the client dials `localhost`.
+Repeat `--hostname` for every form you use, for example a public
+hostname and its IP:
+
+```sh
+wormhole key generate --hostname $relay_host --hostname $relay_ip \
+    --ca-cert ca.crt --ca-key ca.key
+```
+
+Check the names in a certificate with
+`openssl x509 -in wormhole.crt -noout -ext subjectAltName`.
+
+Distribute the output as follows:
+
+- Node A (relay server) gets `wormhole.crt` and `wormhole.key`.
+  The key is the server's private key and does not leave Node A.
+- Node B (client) gets `ca.crt` only, passed as `--tls-ca`. This is
+  the trust anchor the client validates the server against.
+- `ca.key` stays on the admin machine. The relay never needs it.
+  Keep it for issuing replacement certificates later.
+
+#### No CA: use the server certificate as the trust root
+For a single relay you can skip the CA entirely. Generate a
+self-signed server certificate (omit `--ca-cert`/`--ca-key`), serve
+it from Node A, copy only the certificate file (never the key) to
+Node B, and pass that file as the client's `--tls-ca`:
+
+```sh
+# Node A: generate and serve
+wormhole key generate --hostname $relay_host --hostname $relay_ip
+wormhole server --tls-cert wormhole.crt --tls-key wormhole.key
+
+# Node B: trust that exact certificate
+wormhole client --relay-addr $relay_ip:4433 \
+    --tls-ca wormhole.crt -p $listen_port:$target_host:$target_port
+```
+
+The client loads the certificate as a trust anchor. When the relay
+presents it during the handshake, chain validation succeeds
+against the stored copy and the certificate names are then checked
+against the dialed relay address, exactly as with a CA-signed leaf.
+
+Two consequences are worth knowing:
+
+- Trust rests entirely on how the certificate file reaches Node B.
+  Generate it on Node B and copy the certificate to Node A, or copy
+  it back from Node A over a trusted channel (for example `scp`).
+  A certificate fetched from an untrusted source proves nothing.
+- Rotating the relay keypair means redistributing the new
+  certificate to every client and restarting each client. With a
+  CA, clients keep trusting `ca.crt` and only the relay's leaf
+  rotates.

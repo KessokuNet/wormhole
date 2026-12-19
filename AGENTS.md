@@ -34,7 +34,7 @@ the agent and code is required to be responsible for the code's correctness, sec
 - `--transport-bind` is the single reserved UDP port for the QUIC
   transport. It is not a forwarded port.
 - `-p`/`--publish` rules are forwarded ports requested by the client
-  and bound by the relay server. See `docs/publish.md` for the syntax and
+  and bound by the relay server. See `docs/content/docs/publish.mdx` for the syntax and
   semantics; keep it in sync when they change.
 
 

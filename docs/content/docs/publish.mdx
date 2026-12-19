@@ -1,0 +1,97 @@
+---
+title: Port forwarding
+description: Publish syntax for wormhole forwarded ports.
+---
+
+Wormhole uses Docker-style `-p/--publish` syntax. The direction is reversed: the client asks the relay server to listen, and traffic arriving there is forwarded through the tunnel to a local service on the client.
+
+## Syntax
+
+Two equivalent forms. The flat form mirrors Docker. The bracket-grouped form brackets each endpoint (listen on the server, target on the client), which removes the ambiguity when fields are omitted or IPv6 literals are used.
+
+```text
+# Flat (Docker-style)
+[[$listen_ip:]$listen_port:]$target_host:$target_port[/$protocol]
+
+# Bracket-grouped (unambiguous)
+[$listen_endpoint]:[$target_endpoint][/$protocol]
+[$listen_endpoint][$target_endpoint][/$protocol]   # separator colon optional
+
+# where an endpoint is:
+[$host:]$port
+```
+
+The forms may not be mixed in one spec. A bracketed spec has exactly two groups, listen first, target second.
+
+Omitted fields default: `$listen_ip` -> `0.0.0.0`, `$target_host` -> `127.0.0.1`, `$protocol` -> `tcp`. A server started with `--default-listen-ip $listen_ip` binds that address instead of `0.0.0.0` for rules that omit `$listen_ip`. The same defaults apply to omitted hosts in bracketed endpoints.
+
+Accepted flat shapes:
+
+- `$listen_port:$target_host:$target_port`
+- `$listen_ip:$listen_port:$target_host:$target_port`
+- `$listen_port:$target_port`
+- `$listen_ip:$listen_port:$target_port`
+
+## Examples
+
+```sh
+# Server :8080 -> client 127.0.0.1:80
+wormhole client -p 8080:127.0.0.1:80
+
+# Explicit listen IP, hostname target
+wormhole client -p 127.0.0.1:8080:localhost:3000
+
+# Short forms: target host defaults to 127.0.0.1
+wormhole client -p 8080:80
+wormhole client -p 127.0.0.1:8080:80
+
+# SSH on the client, published on server port 2222
+wormhole client -p 2222:127.0.0.1:22
+
+# UDP
+wormhole client -p 5353:127.0.0.1:53/udp
+
+# IPv6: bracket literals in the flat form
+wormhole client -p '[::1]:8080:[::1]:80'
+
+# Bracket-grouped (IPv6 literals nest inside the groups)
+wormhole client -p '[[::1]:8080]:[[::1]:80]'
+wormhole client -p '[127.0.0.1:8080]:[127.0.0.1:80]'
+wormhole client -p '[8080]:[80]'
+wormhole client -p '[127.0.0.1:2222][127.0.0.1:22]'  # separator colon optional
+
+# Multiple publishes: repeat the flag
+wormhole client -p 8080:3000 -p 8443:8443 -p 2222:127.0.0.1:22
+```
+
+## Behavior
+
+`--transport-bind` is the tunnel's one reserved UDP port for QUIC. `-p` rules are separate: forwarded service ports the server listens on only because a client requested them.
+
+A rule that fails to bind (for example the port is taken) is reported back to the client as a per-rule error; the other rules still bind. Listeners close when the requesting client's connection ends.
+
+## Parsing rules
+
+- Colons separate fields only outside `[...]` brackets. IPv6 literals must be bracketed (`[::1]:8080:[::1]:80`); a bare `::1:8080:...` is invalid.
+- In bracketed form, brackets nest: an IPv6 endpoint looks like `[[::1]:8080]`. Plain IPv6 inside a group (`[::1:8080]`) is also valid; the last colon separates host from port. Exactly two groups are required; extra groups (`[8080]:[80]:[90]`) and empty groups (`[8080]:[]`) are invalid.
+- The flat form has 2-4 colon-separated parts (see [Syntax](#syntax)). Empty parts (`8080::80`, leading or trailing colons) are invalid.
+- Three-part flat form, disambiguated by shape: if the first and third parts are ports, it is `$listen_port:$target_host:$target_port`; otherwise it is `$listen_ip:$listen_port:$target_port`.
+- Ports are in `1`–`65535`. The listen port is never implicit.
+- `$listen_ip`, when present, is an IP literal. Hostnames are never resolved for the bind address.
+- `$target_host` is a hostname or an IP literal. It is resolved when the client dials the local service, not when the rule is written.
+- `$protocol` is case-insensitive and is `tcp` or `udp`. Anything else (`sctp`, empty, …) is invalid.
+- Whitespace in host or address parts is invalid.
+- Rules are shown in canonical bracket-grouped form with all defaults explicit: `[$listen_ip:$listen_port]:[$target_host:$target_port]/$protocol` (IPv6 bracketed, hence nested).
+
+Invalid examples:
+
+| Spec | Why it is invalid |
+|---|---|
+| `8080` | Too few parts |
+| `0:80` | Zero port |
+| `99999:80` | Port out of range |
+| `8080:127.0.0.1:80/sctp` | Unsupported protocol |
+| `8080::80` | Empty part |
+| `localhost:8080:127.0.0.1:80` | Listen side must be an IP literal |
+| `[localhost:8080]:[127.0.0.1:80]` | Listen side must be an IP literal |
+| `[8080]:[80]:[90]` | Too many bracketed groups |

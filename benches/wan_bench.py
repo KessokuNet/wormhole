@@ -25,6 +25,7 @@ import os
 import statistics
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -143,12 +144,15 @@ def main():
             transport = free_udp_port()
             tcp_pub = free_tcp_port()
             udp_pub = free_udp_port()
+            cert_dir = tempfile.mkdtemp(prefix="wormhole-wan-")
             env = dict(os.environ)
+            env["WORMHOLE_CERT_DIR"] = cert_dir
             server = subprocess.Popen(
                 [args.bin, "server", "--transport-bind", f"127.0.0.1:{transport}"],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 env=env,
+                cwd=cert_dir,
             )
             client = subprocess.Popen(
                 [
@@ -167,6 +171,7 @@ def main():
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 env=env,
+                cwd=cert_dir,
             )
             procs.extend([server, client])
             try:

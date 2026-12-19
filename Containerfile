@@ -22,6 +22,12 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
 
 FROM scratch
 COPY --from=build /src/wormhole /wormhole
+# The cert store defaults to the working directory, and the
+# server writes ca.crt, wormhole.crt/key, token.key/pub and
+# client.token there on first run. Scratch images have no
+# writable working directory, so mount a volume at a writable
+# path and set WORMHOLE_CERT_DIR to it for store mode (see
+# compose.example.yml).
 # Run unprivileged. Publishing a port below 1024 needs a rootful run
 # (for example --user root) or a raised unprivileged port range.
 USER 65534:65534

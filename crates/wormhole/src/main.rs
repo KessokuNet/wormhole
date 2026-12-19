@@ -1,3 +1,4 @@
+mod certstore;
 mod client;
 mod key;
 mod pem;

@@ -45,22 +45,35 @@ missing, expired, or signed for another issuer or audience.
 ## Running
 
 ```sh
-# Terminal 1: relay server (QUIC transport on UDP 127.0.0.1:4433)
-wormhole server --tls-cert wormhole.crt --tls-key wormhole.key
+# Terminal 1: relay server
+wormhole server
 
-# Terminal 2: client, publishing its local port 3000 on server port 8080
-wormhole client --relay-addr 127.0.0.1:4433 --tls-ca ca.crt \
+# Terminal 2 (same directory): client, publishing its local port 3000 on server port 8080
+wormhole client --relay-addr 127.0.0.1:4433 \
     -p 8080:127.0.0.1:3000
 ```
 
-The client validates the server certificate against `--tls-ca` (repeat
-the flag for several roots; for a self-signed server certificate, pass
-that certificate file itself). `--insecure-skip-verify` accepts any
-server certificate instead: encryption without authentication, for
-quick local tests only. Without `--tls-cert/--tls-key` the server
-generates a fresh self-signed certificate per process. Without
-`--token-key` any client may publish any port.
+With no `--tls-cert`/`--tls-key` and no token key flags, the relay
+uses a cert store in the working directory (override with
+`--cert-dir` / `WORMHOLE_CERT_DIR`): it generates a CA, a server
+certificate, a token signing key, and a client token there on
+first run, and enables token authentication with the store key.
+The client reads `ca.crt` and `client.token` from the same
+directory, so a single-machine setup needs no TLS or token flags.
+Across machines, copy `ca.crt` and `client.token` to the client
+(never `ca.key` or `token.key`). Explicit `--tls-cert`/`--tls-key`,
+`--tls-ca`, `--token`, and `--token-key` take precedence over the
+store. The client validates the server certificate against
+`--tls-ca` (repeat the flag for several roots; for a self-signed
+server certificate, pass that certificate file itself).
+`--insecure-skip-verify` accepts any server certificate instead:
+encryption without authentication, for quick local tests only.
+With an explicit `--token-key` and no cert store in use, the
+server generates a fresh self-signed certificate per process and
+enables token authentication with the given key. Without any
+token key flag and without a cert store, any client may publish
+any port.
 
-See `docs/publish.md` for the `-p/--publish` syntax and semantics,
-and `docs/USAGE.md` for a hands-on walkthrough (smoke test,
-authenticated run, UDP check, and failure cases).
+See `docs/content/docs/publish.mdx` for the `-p/--publish` syntax and semantics,
+and `docs/content/docs/quickstart.mdx`, `docs/content/docs/certificates.mdx`,
+and `docs/content/docs/authentication.mdx` for setup and authenticated runs.

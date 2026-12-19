@@ -19,6 +19,15 @@ Thumbs.db
 wormhole.env
 secrets/
 
+# Cert store files written by `wormhole server` in the working directory
+/ca.crt
+/ca.key
+/wormhole.crt
+/wormhole.key
+/token.key
+/token.pub
+/client.token
+
 # scripts
 #
 __pycache__/

@@ -1,0 +1,49 @@
+---
+title: Quickstart
+description: "Publish a local service through wormhole in four steps."
+---
+
+import { Callout } from 'fumadocs-ui/components/callout';
+import { Step, Steps } from 'fumadocs-ui/components/steps';
+
+
+Two processes: a relay server, and a client behind NAT that connects out to it and asks it to publish a port.
+
+<Steps>
+<Step>
+Start a local service to publish, for example a basic Python HTTP server:
+
+```sh
+python3 -m http.server 3000 --bind 127.0.0.1
+```
+</Step>
+<Step>
+Start the relay server (default UDP port 4433). On first run it writes a cert store into the working directory: a CA, its server certificate, a token signing key, and a client token. Existing files are reused as is.
+
+```sh
+wormhole server
+```
+</Step>
+<Step>
+In the same working directory, start the client to publish the service on relay port 8080:
+
+```sh
+wormhole client --relay-addr 127.0.0.1:4433 -p 8080:127.0.0.1:3000
+```
+</Step>
+<Step>
+Test the published port:
+
+```sh
+curl http://127.0.0.1:8080/
+```
+</Step>
+</Steps>
+
+Expected: the directory listing from the Python server. The server log shows `client authenticated subject=wormhole-local` and a `TCP listener bound` line for port 8080. Stopping the client frees the published port.
+
+<Callout type="warn" title="Cert store token authorizes any port">
+Anyone who can read `client.token` can publish any port on this relay. Keep the cert dir private (the key files are written mode `0600`). For scoped tokens and explicit certificates, see [Authentication](/docs/authentication).
+</Callout>
+
+On two machines, copy `ca.crt` and `client.token` from the cert store directory to the client machine, and run the client there with `--cert-dir $cert_dir`. Never copy `ca.key` or `token.key` to a client.

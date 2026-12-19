@@ -10,10 +10,19 @@ use wormhole_core::crypto;
 use wormhole_core::publish::Publish;
 use wormhole_core::quic;
 
+use crate::certstore::{CERT_DIR_ENV, CertStore};
+
 const RELAY_ADDR_ENV: &str = "WORMHOLE_RELAY_ADDR";
 const TOKEN_ENV: &str = "WORMHOLE_TOKEN";
 const TLS_CA_ENV: &str = "WORMHOLE_TLS_CA";
 const INSECURE_SKIP_VERIFY_ENV: &str = "WORMHOLE_INSECURE_SKIP_VERIFY";
+
+/// How long to wait for a just-started server to finish writing
+/// the cert store before giving up on an explicit store.
+const STORE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Poll interval while waiting for the cert store.
+const STORE_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
 #[derive(Debug, Args)]
 pub struct ClientArgs {
@@ -27,12 +36,29 @@ pub struct ClientArgs {
         value_name = "ADDR"
     )]
     relay_addr: String,
+    /// Directory holding the shared credentials (CA and client token)
+    ///
+    /// Defaults to the working directory. When a cert store is
+    /// present there (`ca.crt` and `client.token`), it supplies
+    /// the trust root and, if `--token` is not given, the token.
+    /// An explicit `--cert-dir` additionally waits up to five
+    /// seconds for a just-started server to write the store.
+    /// `--tls-ca` and `--insecure-skip-verify` take precedence over
+    /// the store CA; `--token` takes precedence over the store token.
+    #[arg(
+        env = CERT_DIR_ENV,
+        long = "cert-dir",
+        value_name = "PATH",
+        conflicts_with = "tls_ca",
+        conflicts_with = "insecure_skip_verify"
+    )]
+    cert_dir: Option<PathBuf>,
     /// Accept any relay server certificate without verifying it
     ///
     /// This gives encryption without authentication. It exists for
     /// local development with the server's per-process self-signed
     /// certificate. Leave it off whenever a trust root is available.
-    #[arg(env = INSECURE_SKIP_VERIFY_ENV, long = "insecure-skip-verify", conflicts_with = "tls_ca")]
+    #[arg(env = INSECURE_SKIP_VERIFY_ENV, long = "insecure-skip-verify", conflicts_with = "tls_ca", conflicts_with = "cert_dir")]
     insecure_skip_verify: bool,
     /// CA certificate file (PEM) to trust for the relay server
     ///
@@ -40,14 +66,16 @@ pub struct ClientArgs {
     /// serving a self-signed certificate, pass that certificate
     /// file itself: it acts as its own trust root. Certificates
     /// come from `wormhole key generate` / `generate-ca`, or from
-    /// external tooling such as OpenSSL.
-    #[arg(env = TLS_CA_ENV, long = "tls-ca", value_name = "PATH")]
+    /// external tooling such as OpenSSL. Takes precedence over
+    /// the cert store CA.
+    #[arg(env = TLS_CA_ENV, long = "tls-ca", value_name = "PATH", conflicts_with = "cert_dir")]
     tls_ca: Vec<PathBuf>,
     /// JWT for the relay server, minted with `wormhole token mint`
     ///
     /// Can also be set with the `WORMHOLE_TOKEN` environment
     /// variable, which keeps it out of the process list. Required
-    /// when the server runs with `--token-key`.
+    /// when the server runs with `--token-key`. Takes precedence
+    /// over the cert store token.
     #[arg(long = "token", env = TOKEN_ENV, value_name = "JWT")]
     token: Option<String>,
     /// Local QUIC transport bind address (UDP)
@@ -89,15 +117,86 @@ pub async fn run(args: ClientArgs) -> Result<()> {
     let ClientArgs {
         transport_bind,
         relay_addr,
+        cert_dir,
         insecure_skip_verify,
         tls_ca,
         token,
         publish,
     } = args;
 
+    // Resolve trust and token before binding the endpoint. The
+    // cert store in the cert dir (explicit --cert-dir, or the
+    // working directory by default) supplies ca.crt as the trust
+    // root and client.token when no --token is given; explicit
+    // --tls-ca/--token win. The store is only ever read here:
+    // generating credentials is the server's job.
+    let store_explicit = cert_dir.is_some();
+    let store_dir = cert_dir.unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+    let store = CertStore::new(&store_dir);
+    // A just-started server writes the store over a few hundred
+    // milliseconds (ca.crt first, client.token last). An explicit
+    // store waits for both; the implicit CWD store only reads
+    // what is already there.
+    if token.is_none() && store.client_token_path().is_none() && store_explicit {
+        tracing::info!(
+            dir = %store_dir.display(),
+            "waiting for cert store client token from a starting server"
+        );
+        let deadline = std::time::Instant::now() + STORE_WAIT;
+        while store.client_token_path().is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(STORE_POLL);
+        }
+    }
+    let token = match (&token, store.client_token_path()) {
+        (Some(token), _) => Some(token.clone()),
+        (None, Some(_)) => {
+            let token = store.client_token()?;
+            tracing::info!(dir = %store_dir.display(), "using client token from cert store");
+            Some(token)
+        }
+        (None, None) => None,
+    };
+
     let endpoint = if insecure_skip_verify {
         tracing::warn!("skipping relay server certificate verification");
         quic::client_endpoint(transport_bind, None)?
+    } else if tls_ca.is_empty() && store.ca_cert_path().is_none() && store_explicit {
+        // The server may still be writing the store. Wait briefly
+        // rather than failing instantly on a startup race.
+        tracing::info!(
+            dir = %store_dir.display(),
+            "waiting for cert store CA from a starting server"
+        );
+        let deadline = std::time::Instant::now() + STORE_WAIT;
+        let ca_path = loop {
+            if let Some(path) = store.ca_cert_path() {
+                break Some(path);
+            }
+            if std::time::Instant::now() >= deadline {
+                break None;
+            }
+            std::thread::sleep(STORE_POLL);
+        };
+        match ca_path {
+            Some(path) => {
+                tracing::info!(
+                    ca = %path.display(),
+                    dir = %store_dir.display(),
+                    "using CA certificate from cert store"
+                );
+                let cert_pem = std::fs::read_to_string(&path)?;
+                let root = crypto::load_cert_pem(&cert_pem)?;
+                quic::client_endpoint(transport_bind, Some(&[root]))?
+            }
+            None => {
+                return Err(eyre!(
+                    "no CA certificate at {} after waiting: start the relay server \
+                     first so it writes the cert store, or copy ca.crt into the \
+                     directory",
+                    store_dir.display()
+                ));
+            }
+        }
     } else if !tls_ca.is_empty() {
         let mut roots = Vec::with_capacity(tls_ca.len());
         for ca in &tls_ca {
@@ -105,14 +204,25 @@ pub async fn run(args: ClientArgs) -> Result<()> {
             roots.push(crypto::load_cert_pem(&cert_pem)?);
         }
         quic::client_endpoint(transport_bind, Some(&roots))?
+    } else if let Some(ca_path) = store.ca_cert_path() {
+        tracing::info!(
+            ca = %ca_path.display(),
+            dir = %store_dir.display(),
+            "using CA certificate from cert store"
+        );
+        let cert_pem = std::fs::read_to_string(&ca_path)?;
+        let root = crypto::load_cert_pem(&cert_pem)?;
+        quic::client_endpoint(transport_bind, Some(&[root]))?
     } else {
         // A locally generated certificate can never match a relay
         // server running as another process, so fail here with the
         // actionable message instead of a TLS handshake error.
         return Err(eyre!(
             "no relay server trust root given: pass --tls-ca <PATH> to validate \
-             the server certificate, or --insecure-skip-verify to connect \
-             without verifying it"
+             the server certificate, use a cert store with ca.crt in {} (started \
+             by the relay server), or --insecure-skip-verify to connect without \
+             verifying it",
+            store_dir.display()
         ));
     };
     tracing::info!(local_addr = %endpoint.local_addr()?, "QUIC transport endpoint ready");

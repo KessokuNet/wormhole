@@ -16,6 +16,7 @@ import socket
 import statistics
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -183,6 +184,9 @@ def main():
     udp_pub = free_udp_port()
 
     procs = []
+    cert_dir = tempfile.mkdtemp(prefix="wormhole-bench-")
+    env = dict(os.environ)
+    env["WORMHOLE_CERT_DIR"] = cert_dir
     try:
         # Direct loopback baseline.
         direct = []
@@ -195,6 +199,8 @@ def main():
             [args.bin, "server", "--transport-bind", f"127.0.0.1:{transport_port}"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            env=env,
+            cwd=cert_dir,
         )
         procs.append(server)
         client = subprocess.Popen(
@@ -211,6 +217,8 @@ def main():
             ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            env=env,
+            cwd=cert_dir,
         )
         procs.append(client)
         if not wait_tcp_listen(tcp_pub):

@@ -13,9 +13,17 @@
 # the tunnel.
 
 # This example uses the no-authentication quickstart settings
-# (ephemeral server certificate, unverified client). For real
-# deployments, mount certificate/token files and unset
-# WORMHOLE_INSECURE_SKIP_VERIFY; see docs/USAGE.md.
+# (ephemeral server certificate, unverified client). Store mode:
+# mount one shared volume at /certs in both services, set
+# WORMHOLE_CERT_DIR=/certs and WORMHOLE_TLS_HOSTNAME=relay on the
+# relay, and drop WORMHOLE_INSECURE_SKIP_VERIFY on the client. The
+# relay writes ca.crt, wormhole.crt/key, token.key/pub and
+# client.token into the volume on first run; the client reads
+# ca.crt and client.token from it. Same-host only: keep ca.key and
+# token.key out of any client-readable copy when splitting the
+# store across machines. For explicit cert/key/token files
+# instead, mount them and set the WORMHOLE_TLS_*/WORMHOLE_TOKEN_
+# KEY vars (see docs/content/docs/authentication.mdx).
 
 services:
     relay:
@@ -28,6 +36,10 @@ services:
         # such as certificate and token key paths.
         environment:
             WORMHOLE_TRANSPORT_BIND: "0.0.0.0:4433"
+            # Store mode (see header note): uncomment volumes and
+            # drop WORMHOLE_INSECURE_SKIP_VERIFY on the client.
+            # WORMHOLE_CERT_DIR: "/certs"
+            # WORMHOLE_TLS_HOSTNAME: "relay"
         env_file:
             - path: wormhole.env
               required: false
@@ -53,6 +65,8 @@ services:
         #       uid: "65534"
         #       gid: "65534"
         #       mode: 0444
+        # volumes:
+        #     - wormhole-certs:/certs
         command: ["server"]
         ports:
             # QUIC transport
@@ -75,6 +89,8 @@ services:
         environment:
             WORMHOLE_RELAY_ADDR: "relay:4433"
             WORMHOLE_INSECURE_SKIP_VERIFY: "true"
+            # Store mode: WORMHOLE_CERT_DIR: "/certs" (and drop
+            # WORMHOLE_INSECURE_SKIP_VERIFY above).
         env_file:
             - path: wormhole.env
               required: false
@@ -87,6 +103,8 @@ services:
         #       uid: "65534"
         #       gid: "65534"
         #       mode: 0444
+        # volumes:
+        #     - wormhole-certs:/certs
         command:
             - client
             - -p
@@ -101,6 +119,9 @@ services:
 # On Podman (which bind-mounts these files instead of a tmpfs),
 # make sure the host files are readable by the container user and,
 # on SELinux hosts, relabeled: chcon -t container_file_t secrets/*.
+volumes:
+    wormhole-certs:
+
 secrets:
     wormhole_crt:
         file: ./secrets/wormhole.crt

@@ -1,141 +1,21 @@
-# Usage
+---
+title: Authentication
+description: "Client tokens for wormhole: minting scoped tokens, running authenticated, and rotation."
+---
 
-How to use wormhole and its relay server to publish local services behind NATs and firewalls.
-
-## Quickstart
-
-This requires 2 nodes: a relay server and an ingress client.
-The relay server is the outward-facing gateway that accepts connections externally, and forwards them
-to the client.
-The client is your node behind a NAT or firewall, which reaches out to the relay to advertise its local service.
-
-```mermaid
-graph TD
-    User["curl / external client"] -->|"published port :8080"| A["Node A: relay server"]
-    A -->|"QUIC over UDP :4433 (Node B connects out)"| B["Node B: ingress client"]
-    B -->|"local service on same node (127.0.0.1:3000)"| B
-```
-
-Start a local service to publish in the background on node B, for example a basic Python HTTP server:
-
-```sh
-python3 -m http.server 3000 --bind 127.0.0.1
-```
-
-On another session as node A, start the relay server on a UDP port (default 4433):
-
-> [!WARNING]
-> This sets up an insecure relay server with no authentication. Anyone who can reach the UDP port can publish ports on your behalf. Use this only for local testing.
-
-```sh
-wormhole server --transport-bind 0.0.0.0:4433
-```
-
-Now back on node B, start the client to advertise its local service on the relay server's port 8080:
-
-```sh
-wormhole client --relay-addr 127.0.0.1:4433 \
-    --insecure-skip-verify -p 8080:127.0.0.1:3000
-```
-
-Finally, on an external client (or the same machine), test the published port:
-
-```sh
-curl -v http://127.0.0.1:8080/
-```
-
-Expected: the directory listing from the Python server in terminal 1.
-The server log shows a `TCP listener bound` line for port 8080.
-Stopping the client frees the published port.
-
-## Authentication
+import { Callout } from 'fumadocs-ui/components/callout';
+import { Step, Steps } from 'fumadocs-ui/components/steps';
 
 Two credential pairs are involved, and they solve different problems:
 
-- **TLS certificates** authenticate the relay server to the client.
-- **Tokens** authenticate the client to the relay server, and limit
-  which ports it may publish.
+- **TLS certificates** authenticate the relay server to the client. See [Certificates](/docs/certificates).
+- **Tokens** authenticate the client to the relay server, and limit which ports it may publish.
 
-Mint both on an admin machine (or on Node A for a single-machine
-test), then distribute only the parts each node needs. Processes load
-credentials once at startup, so restart a process whenever its
-credentials change.
+For a single machine, the cert store covers both pairs: the relay generates the CA, its server certificate, and the token signing key on first run, and mints a client token authorizing every rule. Copy `ca.crt` and `client.token` to a client on another machine (never `ca.key` or `token.key`).
 
-### Certificates
-
-Create a CA once, then issue the relay server its certificate.
-The two commands are not alternatives; `generate` never creates
-a CA:
-
-| Command | Creates | Typical use |
-|---|---|---|
-| `key generate-ca` | CA certificate and key (`CA:TRUE`) | Signing server certificates; client trust anchor via `--tls-ca` |
-| `key generate` | Server (end-entity) certificate and key | Relay `--tls-cert`/`--tls-key`; self-signed by default, or signed by a CA with `--ca-cert`/`--ca-key` |
-
-```sh
-wormhole key generate-ca
-wormhole key generate --hostname 127.0.0.1 \
-    --ca-cert ca.crt --ca-key ca.key
-```
-
-The `--hostname` values become certificate names and must match the
-name or IP the client dials in `--relay-addr`. The default
-`localhost` name is only valid when the client dials `localhost`.
-Repeat `--hostname` for every form you use, for example a public
-hostname and its IP:
-
-```sh
-wormhole key generate --hostname $relay_host --hostname $relay_ip \
-    --ca-cert ca.crt --ca-key ca.key
-```
-
-Check the names in a certificate with
-`openssl x509 -in wormhole.crt -noout -ext subjectAltName`.
-
-Distribute the output as follows:
-
-- Node A (relay server) gets `wormhole.crt` and `wormhole.key`.
-  The key is the server's private key and does not leave Node A.
-- Node B (client) gets `ca.crt` only, passed as `--tls-ca`. This is
-  the trust anchor the client validates the server against.
-- `ca.key` stays on the admin machine. The relay never needs it.
-  Keep it for issuing replacement certificates later.
-
-#### No CA: use the server certificate as the trust root
-
-For a single relay you can skip the CA entirely. Generate a
-self-signed server certificate (omit `--ca-cert`/`--ca-key`), serve
-it from Node A, copy only the certificate file (never the key) to
-Node B, and pass that file as the client's `--tls-ca`:
-
-```sh
-# Node A: generate and serve
-wormhole key generate --hostname $relay_host --hostname $relay_ip
-wormhole server --tls-cert wormhole.crt --tls-key wormhole.key
-
-# Node B: trust that exact certificate
-wormhole client --relay-addr $relay_ip:4433 \
-    --tls-ca wormhole.crt -p $listen_port:$target_host:$target_port
-```
-
-The client loads the certificate as a trust anchor. When the relay
-presents it during the handshake, chain validation succeeds
-against the stored copy and the certificate names are then checked
-against the dialed relay address, exactly as with a CA-signed leaf.
-
-Two consequences are worth knowing:
-
-- Trust rests entirely on how the certificate file reaches Node B.
-  Generate it on Node B and copy the certificate to Node A, or copy
-  it back from Node A over a trusted channel (for example `scp`).
-  A certificate fetched from an untrusted source proves nothing.
-- Rotating the relay keypair means redistributing the new
-  certificate to every client and restarting each client. With a
-  CA, clients keep trusting `ca.crt` and only the relay's leaf
-  rotates.
+For tighter control, mint tokens explicitly on an admin machine (or on Node A for a single-machine test), then distribute only the parts each node needs. Processes load credentials once at startup, so restart a process whenever its credentials change. Explicit flags (`--tls-cert`/`--tls-key`, `--tls-ca`, `--token`, `--token-key`) take precedence over the cert store.
 
 ### Tokens
-
 Generate the signing key pair once, on the machine that mints tokens:
 
 ```sh
@@ -165,24 +45,18 @@ TOKEN=$(wormhole token mint --key token.key \
     --subject alice --ttl 1h --allow 8080:127.0.0.1:3000)
 ```
 
-> [!NOTE]
-> Token logs go to stderr, so the command substitution above captures
-> only the token itself. Print its first characters to sanity-check
-> it: `echo "$TOKEN" | cut -c1-30` should start with
-> `eyJ0eXAiOiJKV1QiLCJhbGciOiJNTC1EU0EtNjUifQ` (the base64 of the
-> `ML-DSA-65` JOSE header). A legacy Ed25519 token starts with
-> `eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSJ9` instead.
+<Callout type="info" title="Checking a minted token">
+Token logs go to stderr, so the command substitution above captures only the token itself. Print its first characters to sanity-check it: `echo "$TOKEN" | cut -c1-30` should start with `eyJ0eXAiOiJKV1QiLCJhbGciOiJNTC1EU0EtNjUifQ` (the base64 of the `ML-DSA-65` JOSE header). A legacy Ed25519 token starts with `eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSJ9` instead.
+</Callout>
 
 The `--subject` value is any name you choose for this client, for
 example your username or the machine's hostname. Nothing checks it
 against an account database. It is stored in the token and appears
 in the server log, so you can tell clients apart.
 
-> [!WARNING]
-> Mint the token with `--allow` entries for
-> every rule the client will request. A token minted without any
-> allowance authorizes no ports: authentication
-> succeeds, then every rule is rejected as `not authorized by token`.
+<Callout type="warn" title="A token without allowances authorizes no ports">
+Mint the token with `--allow` entries for every rule the client will request. A token minted without any allowance authorizes no ports: authentication succeeds, then every rule is rejected as `not authorized by token`.
+</Callout>
 
 Authorization matches field by field against the token's structured
 `allow` entries. Listen port, protocol, target host, and target port
@@ -194,28 +68,27 @@ token (see Rotation). This keeps a specifically scoped token from
 being retargeted at arbitrary internal hosts behind the client.
 
 ### Minting a token for specific ports
+The token's publish list is its ACL. To mint a token for specific ports:
 
-The token's publish list is its ACL. To mint a token for specific
-ports:
+<Steps>
+<Step>
+Write down every rule the client will request, in publish syntax (`$listen_port:$target_host:$target_port[/$protocol]`). Include rules for services on other hosts behind the client by naming their addresses as targets.
+</Step>
+<Step>
+Mint one token for that client, listing exactly those rules:
 
-1. Write down every rule the client will request, in publish syntax
-   (`$listen_port:$target_host:$target_port[/$protocol]`). Include
-   rules for services on other hosts behind the client by naming
-   their addresses as targets.
-2. Mint one token for that client, listing exactly those rules:
+```sh
+TOKEN=$(wormhole token mint --key token.key \
+    --subject $client_name --ttl 24h \
+    --allow $listen_port:$target_host:$target_port)
+```
 
-    ```sh
-    TOKEN=$(wormhole token mint --key token.key \
-        --subject $client_name --ttl 24h \
-        --allow $listen_port:$target_host:$target_port)
-    ```
-
-    Repeat `--allow` once per entry. Omit the target to authorize
-    any target on that listen port, and use `--allow *` for any
-    port. Use `--ttl never` only when the token must not expire:
-    it remains valid until the signing key is rotated.
-3. Verify the decoded claims list exactly those rules (next
-   paragraph), then store the token on the client and restart it.
+Repeat `--allow` once per entry. Omit the target to authorize any target on that listen port, and use `--allow *` for any port. Use `--ttl never` only when the token must not expire: it remains valid until the signing key is rotated.
+</Step>
+<Step>
+Verify the decoded claims list exactly those rules (next paragraph), then store the token on the client and restart it.
+</Step>
+</Steps>
 
 Inspect a token's claims (subject, expiry, authorized rules) by
 decoding its payload:
@@ -230,7 +103,6 @@ when the client starts. The client reads `WORMHOLE_TOKEN` at
 startup. Never commit a token to version control.
 
 #### Allow entry forms
-
 Each `--allow` entry is one ACL rule. The grammar is:
 
 ```text
@@ -277,7 +149,6 @@ claim instead of `allow`; the relay accepts both forms, but new
 tokens should use `--allow` entries.
 
 ### Run authenticated
-
 On node A, start the relay server with the TLS certificate and token
 verification required:
 
@@ -306,7 +177,6 @@ Expected: the Python directory listing, and the server log shows
 `client authenticated subject=alice`.
 
 ### Rotation
-
 - **Token expiry or rule change:** mint a new token with the new
   rules or a later `--ttl`, update Node B's environment, and restart
   the client. The old token stays valid until it expires; there is
@@ -327,7 +197,7 @@ Expected: the Python directory listing, and the server log shows
   again. Ed25519 tokens stop verifying at that point.
 - **Certificate expiry or reissue:** move the old `wormhole.crt` and
   `wormhole.key` aside (generation never overwrites), issue a new
-  pair with the same `--hostname` values, copy the new certificate
+  pair with the same `--hostname` values (see [Certificates](/docs/certificates)), copy the new certificate
   to Node B as its trust root if the key changed, then restart both
   processes.
 
@@ -367,8 +237,7 @@ python3 -m http.server 3000 --bind
 # Node B
 ```
 
-### Run Node A as a systemd service
-
+## Run Node A as a systemd service
 On the bastion, install the binary and credentials in system
 locations and run the relay as a system service, so it restarts on
 failure and starts at boot:
@@ -378,12 +247,13 @@ failure and starts at boot:
 scp target/release/wormhole $relay_host:/tmp/wormhole
 ssh $relay_host sudo install -m 0755 /tmp/wormhole /usr/local/bin/wormhole
 
-# Credentials directory (certificates and the token public key):
+# Cert store directory. The relay generates ca.crt/ca.key,
+# wormhole.crt/wormhole.key, token.key/token.pub and client.token
+# there on first run. For explicitly minted files instead, copy
+# wormhole.crt and token.pub here (and wormhole.key at mode 0600)
+# and set WORMHOLE_TLS_CERT/WORMHOLE_TLS_KEY/WORMHOLE_TOKEN_KEY
+# below.
 sudo install -d -o "$USER" -g "$USER" -m 0750 /etc/pki/wormhole
-sudo cp wormhole.crt token.pub /etc/pki/wormhole/
-sudo cp wormhole.key /etc/pki/wormhole/wormhole.key
-sudo chown "$USER":"$USER" /etc/pki/wormhole/*
-sudo chmod 0600 /etc/pki/wormhole/wormhole.key
 ```
 
 On SELinux hosts, files copied out of a home directory keep their
@@ -400,9 +270,8 @@ file optional: without it the server uses its built-in defaults.
 
 ```sh
 WORMHOLE_TRANSPORT_BIND=0.0.0.0:4433
-WORMHOLE_TLS_CERT=/etc/pki/wormhole/wormhole.crt
-WORMHOLE_TLS_KEY=/etc/pki/wormhole/wormhole.key
-WORMHOLE_TOKEN_KEY=/etc/pki/wormhole/token.pub
+WORMHOLE_CERT_DIR=/etc/pki/wormhole
+WORMHOLE_TLS_HOSTNAME=$relay_host
 WORMHOLE_DEFAULT_LISTEN_IP=0.0.0.0
 ```
 
@@ -442,6 +311,10 @@ Edit `/etc/sysconfig/wormhole` and run
   means the server has no token authentication configured.
 - Key and token files are never overwritten. Use a fresh directory or
   remove old `ca.crt`, `ca.key`, `wormhole.crt`, `wormhole.key`,
-  `token.key`, and `token.pub` files between runs.
+  `token.key`, `token.pub`, and `client.token` files between runs.
+  The relay server also verifies the cert store `client.token` at
+  startup when store mode is on; if the token no longer matches the
+  server token configuration, startup fails with a message naming
+  the cert dir.
 - Mint the token after choosing ports: the token stores the exact
   rules it authorizes, in canonical form.

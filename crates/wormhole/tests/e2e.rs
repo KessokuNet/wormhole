@@ -36,6 +36,8 @@ fn bin() -> &'static str {
 fn run_ok(args: &[&str]) -> String {
     let output = Command::new(bin())
         .args(args)
+        .env_remove("WORMHOLE_CERT_DIR")
+        .env_remove("WORMHOLE_TOKEN")
         .output()
         .expect("failed to run wormhole");
     assert!(
@@ -46,16 +48,36 @@ fn run_ok(args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
-fn spawn(args: &[String], env_token: Option<&str>) -> ChildGuard {
+/// Spawn with a working directory and cert dir override. Tests
+/// that do not pass a cert dir get an empty temp dir as cwd, so
+/// the CWD default store never touches the repo root.
+fn spawn_in(
+    args: &[String],
+    env_token: Option<&str>,
+    cwd: Option<&std::path::Path>,
+    cert_dir: Option<&std::path::Path>,
+) -> ChildGuard {
     let mut command = Command::new(bin());
-    command
-        .args(args)
-        .env_remove("WORMHOLE_TOKEN")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    command.args(args).env_remove("WORMHOLE_TOKEN");
     if let Some(token) = env_token {
         command.env("WORMHOLE_TOKEN", token);
     }
+    match (cwd, cert_dir) {
+        (Some(dir), None) => {
+            command.current_dir(dir).env_remove("WORMHOLE_CERT_DIR");
+        }
+        (Some(dir), Some(store)) => {
+            command.current_dir(dir);
+            command.env("WORMHOLE_CERT_DIR", store);
+        }
+        (None, Some(store)) => {
+            command.env("WORMHOLE_CERT_DIR", store);
+        }
+        (None, None) => {
+            command.env_remove("WORMHOLE_CERT_DIR");
+        }
+    }
+    command.stdout(Stdio::null()).stderr(Stdio::null());
     ChildGuard(command.spawn().expect("failed to spawn wormhole"))
 }
 
@@ -111,6 +133,20 @@ fn spawn_udp_echo() -> u16 {
     port
 }
 
+fn temp_store(label: &str) -> TempDir {
+    let unique = format!(
+        "wormhole-{label}-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let dir = TempDir(std::env::temp_dir().join(unique));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    dir
+}
+
 fn try_tcp_echo(addr: SocketAddr) -> bool {
     let Ok(mut stream) = TcpStream::connect(addr) else {
         return false;
@@ -125,16 +161,7 @@ fn try_tcp_echo(addr: SocketAddr) -> bool {
 
 #[test]
 fn cli_end_to_end_with_tls_and_token_auth() {
-    let unique = format!(
-        "wormhole-e2e-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
-    let dir = TempDir(std::env::temp_dir().join(unique));
-    std::fs::create_dir_all(&dir.0).unwrap();
+    let dir = temp_store("e2e");
     let path = |name: &str| dir.0.join(name).to_string_lossy().into_owned();
 
     // Credentials, minted through the CLI under test.
@@ -192,7 +219,7 @@ fn cli_end_to_end_with_tls_and_token_auth() {
     assert_eq!(token.matches('.').count(), 2, "not a JWT: {token}");
 
     let relay_addr = format!("127.0.0.1:{transport_port}");
-    let _server = spawn(
+    let _server = spawn_in(
         &[
             "server".to_string(),
             "--transport-bind".to_string(),
@@ -205,10 +232,12 @@ fn cli_end_to_end_with_tls_and_token_auth() {
             path("token.pub"),
         ],
         None,
+        Some(&dir.0),
+        None,
     );
 
     // Authorized client requests both rules; only TCP may bind.
-    let client = spawn(
+    let client = spawn_in(
         &[
             "client".to_string(),
             "--relay-addr".to_string(),
@@ -221,6 +250,8 @@ fn cli_end_to_end_with_tls_and_token_auth() {
             format!("{udp_listen}:127.0.0.1:{udp_target}/udp"),
         ],
         Some(token),
+        Some(&dir.0),
+        None,
     );
 
     let tcp_addr: SocketAddr = format!("127.0.0.1:{tcp_listen}").parse().unwrap();
@@ -250,7 +281,7 @@ fn cli_end_to_end_with_tls_and_token_auth() {
     std::thread::sleep(Duration::from_millis(300));
 
     // A tokenless client against the same server is rejected and exits.
-    let mut bad_client = spawn(
+    let mut bad_client = spawn_in(
         &[
             "client".to_string(),
             "--relay-addr".to_string(),
@@ -260,6 +291,8 @@ fn cli_end_to_end_with_tls_and_token_auth() {
             "-p".to_string(),
             format!("{tcp_listen}:127.0.0.1:{tcp_target}"),
         ],
+        None,
+        Some(&dir.0),
         None,
     );
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -274,4 +307,73 @@ fn cli_end_to_end_with_tls_and_token_auth() {
         std::thread::sleep(Duration::from_millis(100));
     };
     assert!(!status.success(), "tokenless client must exit nonzero");
+}
+
+/// Store mode: the server auto-provisions a CA, server certificate,
+/// token signing key, and client token in the cert dir on first
+/// run. The client reuses the same store with no TLS or token
+/// flags. The client is started first on purpose to exercise the
+/// explicit-store wait.
+#[test]
+fn cli_end_to_end_with_cert_store() {
+    let store = temp_store("store");
+    let transport_port = free_udp_port();
+    let tcp_listen = free_tcp_port();
+    let tcp_target = spawn_tcp_echo();
+    let relay_addr = format!("127.0.0.1:{transport_port}");
+
+    let _client = spawn_in(
+        &[
+            "client".to_string(),
+            "--relay-addr".to_string(),
+            relay_addr.clone(),
+            "-p".to_string(),
+            format!("{tcp_listen}:127.0.0.1:{tcp_target}"),
+        ],
+        None,
+        Some(&store.0),
+        Some(&store.0),
+    );
+    let _server = spawn_in(
+        &[
+            "server".to_string(),
+            "--transport-bind".to_string(),
+            relay_addr,
+        ],
+        None,
+        Some(&store.0),
+        Some(&store.0),
+    );
+
+    // The server writes the store asynchronously after spawn.
+    let store_deadline = Instant::now() + Duration::from_secs(15);
+    for name in [
+        "ca.crt",
+        "ca.key",
+        "wormhole.crt",
+        "wormhole.key",
+        "token.key",
+        "token.pub",
+        "client.token",
+    ] {
+        while !store.0.join(name).is_file() {
+            assert!(
+                Instant::now() < store_deadline,
+                "cert store file {name} was not written"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    let token = std::fs::read_to_string(store.0.join("client.token")).unwrap();
+    assert_eq!(token.trim().matches('.').count(), 2, "not a JWT");
+
+    let tcp_addr: SocketAddr = format!("127.0.0.1:{tcp_listen}").parse().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !try_tcp_echo(tcp_addr) {
+        assert!(
+            Instant::now() < deadline,
+            "cert store tunnel never forwarded"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }

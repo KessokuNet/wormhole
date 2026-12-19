@@ -24,11 +24,12 @@ pub(crate) fn write_pem_file(path: &Path, contents: &str, private: bool) -> Resu
         options.mode(0o600);
     }
     let mut file = options.open(path).map_err(|source| {
-        if source.kind() == std::io::ErrorKind::AlreadyExists {
-            eyre!("refusing to overwrite existing file `{}`", path.display())
+        let message = if source.kind() == std::io::ErrorKind::AlreadyExists {
+            format!("refusing to overwrite existing file `{}`", path.display())
         } else {
-            eyre!(source).wrap_err(format!("failed to create `{}`", path.display()))
-        }
+            format!("failed to create `{}`", path.display())
+        };
+        eyre!(source).wrap_err(message)
     })?;
     file.write_all(contents.as_bytes())?;
     Ok(())

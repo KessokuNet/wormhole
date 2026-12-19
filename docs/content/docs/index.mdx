@@ -8,7 +8,11 @@ It uses QUIC datagrams for TCP and UDP traffic, multiplexing multiple streams ov
 
 ## Architecture
 
-The relay server is the only node with a reachable public address in a typical deployment. The client sits behind (CG)NAT or a firewall, connects out to the relay over QUIC, and asks it to publish ports. Traffic to a published port travels from the external user to the relay, over the QUIC tunnel to the client, and on to the local service or a neighbouring host the client can reach.
+The relay server is the only node with a reachable public address in a typical deployment.
+
+The client sits behind (CG)NAT or a firewall, connects out to the relay over QUIC, and asks it to publish ports.
+
+Traffic to a published port travels from the external user to the relay over the QUIC tunnel to the client, and onto the local service or a neighbouring host the client can reach.
 
 <Mermaid
   chart={

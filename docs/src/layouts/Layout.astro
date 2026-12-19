@@ -34,7 +34,22 @@ const { title, description, image } = Astro.props;
         <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
         <title>{title}</title>
         {description && <meta name="description" content={description} />}
+        <meta property="og:title" content={title} />
+        {description && (
+            <meta property="og:description" content={description} />
+        )}
+        <meta property="og:type" content="website" />
+        <meta property="og:url" content={Astro.url} />
+        <meta
+            name="twitter:card"
+            content={image ? "summary_large_image" : "summary"}
+        />
+        <meta name="twitter:title" content={title} />
+        {description && (
+            <meta name="twitter:description" content={description} />
+        )}
         {image && <meta property="og:image" content={image} />}
+        {image && <meta name="twitter:image" content={image} />}
         <ClientRouter />
     </head>
     <body class="flex flex-col min-h-screen">

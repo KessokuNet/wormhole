@@ -160,6 +160,21 @@ html > body[data-scroll-locked] {
     --sidebar-ring: var(--color-fd-ring);
 }
 
+/* Mermaid diagrams (see src/components/mdx/mermaid.tsx) follow the
+   Fumadocs light/dark palette. */
+.pele {
+    --pele-font: var(--font-sans);
+    --pele-font-mono: var(--font-mono);
+    --pele-bg: var(--color-fd-background);
+    --pele-fg: var(--color-fd-foreground);
+    --pele-muted: var(--color-fd-muted-foreground);
+    --pele-line: var(--color-fd-muted-foreground);
+    --pele-surface: var(--color-fd-card);
+    --pele-surface-alt: var(--color-fd-secondary);
+    --pele-border: var(--color-fd-border);
+    --pele-accent: var(--color-fd-primary);
+}
+
 /* TTY cursor blink for the hero word rotator (see TtyWord). */
 @keyframes hero-cursor-blink {
     0%,

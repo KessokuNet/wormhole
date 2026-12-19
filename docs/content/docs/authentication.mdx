@@ -206,18 +206,7 @@ Expected: the Python directory listing, and the server log shows
 A real production use case is to run the relay server on a bastion node with a public IP address, and the client behind a private network with (CG)NAT/firewall.
 The relay server accepts connections on its public IP and forwards them to the client, which encapsulates L4 packets over QUIC.
 
-```mermaid
-graph TD
-    subgraph Priv["Private network: (CG)NAT / firewall"]
-        direction LR
-        B["Node B: ingress client"]
-        B -->|"local service on same node"| B
-        C["Node C"]
-        B <-->|| C
-    end
-    User["External user"] -->|"published port :8080 on the public IP"| A["Node A: relay server (bastion, public IP)"]
-    A <-->|"QUIC tunnel over UDP :4433, initiated outbound by Node B"| B
-```
+See [Architecture](/docs#architecture) for the diagram of a bastion relay in front of a private network.
 
 In this scenario, the bastion relay is the only one with a reachable public IP address, the client behind the private network can reach out to it and advertise its services, and can also forward other neighbouring hosts' services through the same tunnel.
 

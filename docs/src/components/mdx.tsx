@@ -1,6 +1,7 @@
 import defaultMdxComponents from "fumadocs-ui/mdx";
 import { DocsBody } from "fumadocs-ui/layouts/docs/page";
 import { Accordion, Accordions } from "fumadocs-ui/components/accordion";
+import { Mermaid } from "@/components/mdx/mermaid";
 import type { MDXComponents } from "mdx/types";
 
 // Accordions is not in fumadocs-ui/mdx defaults, but importing it
@@ -11,6 +12,7 @@ export function getMDXComponents(components?: MDXComponents) {
         ...defaultMdxComponents,
         Accordion,
         Accordions,
+        Mermaid,
         ...components,
     } satisfies MDXComponents;
 }

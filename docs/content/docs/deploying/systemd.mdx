@@ -52,4 +52,4 @@ sudo journalctl -u wormhole -f
 
 Edit `/etc/sysconfig/wormhole` and run `sudo systemctl restart wormhole` to apply changes; every `wormhole server` flag has a `WORMHOLE_...` env var (see `wormhole server --help`).
 
-For the topology this serves (public relay, client behind NAT/CGNAT, forwarding neighbours), see [Authentication](/docs/authentication#across-multiple-machines).
+For the topology this serves (public relay, client behind NAT/CGNAT, forwarding neighbours), see [Architecture](/docs#architecture).

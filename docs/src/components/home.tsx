@@ -303,10 +303,10 @@ export function Landing() {
                                         </a>{" "}
                                         and{" "}
                                         <a
-                                            href="/docs/authentication#across-multiple-machines"
+                                            href="/docs#architecture"
                                             className="tooltip-link"
                                         >
-                                            across multiple machines
+                                            architecture
                                         </a>
                                         .
                                     </TooltipContent>

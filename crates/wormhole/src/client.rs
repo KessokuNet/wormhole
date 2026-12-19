@@ -16,6 +16,7 @@ const RELAY_ADDR_ENV: &str = "WORMHOLE_RELAY_ADDR";
 const TOKEN_ENV: &str = "WORMHOLE_TOKEN";
 const TLS_CA_ENV: &str = "WORMHOLE_TLS_CA";
 const INSECURE_SKIP_VERIFY_ENV: &str = "WORMHOLE_INSECURE_SKIP_VERIFY";
+const SEND_PROXY_V2_ENV: &str = "WORMHOLE_SEND_PROXY_V2";
 
 /// How long to wait for a just-started server to finish writing
 /// the cert store before giving up on an explicit store.
@@ -111,6 +112,15 @@ pub struct ClientArgs {
     ///   -p 5353:127.0.0.1:53/udp
     #[arg(short = 'p', long = "publish", value_name = "SPEC")]
     publish: Vec<Publish>,
+    /// Send PROXY protocol v2 headers to local services
+    ///
+    /// Each forwarded TCP connection starts with a PROXY v2 header,
+    /// and each forwarded UDP datagram is preceded by one. The header
+    /// names the original source and destination endpoints as the
+    /// relay server saw them. Enable this only when the local service
+    /// is configured to expect and consume the header.
+    #[arg(env = SEND_PROXY_V2_ENV, long = "send-proxy-v2")]
+    send_proxy_v2: bool,
 }
 
 pub async fn run(args: ClientArgs) -> Result<()> {
@@ -122,6 +132,7 @@ pub async fn run(args: ClientArgs) -> Result<()> {
         tls_ca,
         token,
         publish,
+        send_proxy_v2,
     } = args;
 
     // Resolve trust and token before binding the endpoint. The
@@ -228,7 +239,7 @@ pub async fn run(args: ClientArgs) -> Result<()> {
     tracing::info!(local_addr = %endpoint.local_addr()?, "QUIC transport endpoint ready");
 
     let backend = ForwardingBackend::new(BackendKind::default());
-    let run = backend.run_client(endpoint.clone(), relay_addr, token, publish);
+    let run = backend.run_client(endpoint.clone(), relay_addr, token, publish, send_proxy_v2);
     tokio::pin!(run);
     tokio::select! {
         result = &mut run => result?,

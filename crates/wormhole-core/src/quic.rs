@@ -11,8 +11,10 @@ use rustls::pki_types::CertificateDer;
 use crate::crypto::{CertKeyPair, SkipServerCertVerifier, crypto_provider};
 use crate::error::{Error, Result};
 
-/// ALPN protocol identifier for wormhole connections.
-pub const ALPN_PROTOCOL: &[u8] = b"wormhole/0";
+/// ALPN protocol identifier for wormhole connections. Version 1
+/// stream and datagram headers carry peer endpoints, so a version 0
+/// peer cannot interwork.
+pub const ALPN_PROTOCOL: &[u8] = b"wormhole/1";
 
 /// Maximum concurrent bidirectional streams per connection. One stream
 /// carries one forwarded TCP connection, plus the control stream.

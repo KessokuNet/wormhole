@@ -74,6 +74,18 @@ enables token authentication with the given key. Without any
 token key flag and without a cert store, any client may publish
 any port.
 
+## PROXY protocol v2
+
+Two independent flags preserve the original source and destination
+addresses with PROXY protocol version 2 headers. Start the server
+with `--accept-proxy-v2` when a trusted proxy in front of it (such
+as a load balancer) sends those headers to the published ports: the
+server strips each header and forwards the advertised endpoints.
+Start the client with `--send-proxy-v2` when the local service
+expects a header: the client writes one ahead of each forwarded
+TCP stream and UDP datagram. See `docs/content/docs/proxy-v2.mdx` for the
+details and the security caveat.
+
 See `docs/content/docs/publish.mdx` for the `-p/--publish` syntax and semantics,
 and `docs/content/docs/quickstart.mdx`, `docs/content/docs/certificates.mdx`,
 and `docs/content/docs/authentication.mdx` for setup and authenticated runs.

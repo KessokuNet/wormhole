@@ -289,7 +289,7 @@ export function Landing() {
                                 your ISP. no CGNAT headaches.
                                 <br />
                                 <br />
-                                wormhole reaches out through NAT to a relay
+                                wormhole punches through NAT and reaches out to a relay
                                 server. the relay publishes your service to the
                                 internet or a private site.
                                 <br />

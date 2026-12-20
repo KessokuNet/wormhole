@@ -52,6 +52,99 @@ const FLOW_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// relying on discovery having completed.
 const FALLBACK_MAX_DATAGRAM: usize = 1200;
 
+/// Number of QUIC connections a client session is sharded across.
+/// Each accepted TCP connection and UDP flow is assigned to one shard
+/// connection, so forwarding work spreads across independent Quinn
+/// connection drivers. One is the single-connection default.
+const DEFAULT_SHARDS: usize = 1;
+
+const MAX_SHARDS: usize = 16;
+
+fn shard_count() -> usize {
+    match std::env::var("WORMHOLE_SHARDS") {
+        Ok(v) => v
+            .parse::<usize>()
+            .map(|n| n.clamp(1, MAX_SHARDS))
+            .unwrap_or(DEFAULT_SHARDS),
+        Err(_) => DEFAULT_SHARDS,
+    }
+}
+
+/// Shards registered for one client session on the relay server.
+/// The first connection of a session owns the listeners; later
+/// connections only add forwarding capacity under the same session id.
+struct SessionPool {
+    connections: Mutex<Vec<Connection>>,
+    next: std::sync::atomic::AtomicUsize,
+    /// Session-scoped UDP routing context, set by the primary
+    /// connection once its UDP listeners are bound. Shards read from it
+    /// to deliver client replies to the right bound socket.
+    udp_state: Mutex<Option<Arc<Mutex<ServerUdpState>>>>,
+    udp_sockets: Mutex<Option<Arc<HashMap<u32, Arc<UdpSocket>>>>>,
+    /// Reply-reader tasks, one per shard connection.
+    readers: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+impl SessionPool {
+    fn new(connection: Connection) -> Arc<Self> {
+        Arc::new(Self {
+            connections: Mutex::new(vec![connection]),
+            next: std::sync::atomic::AtomicUsize::new(0),
+            udp_state: Mutex::new(None),
+            udp_sockets: Mutex::new(None),
+            readers: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Register a shard connection for the session, or return false when
+    /// the session already has room for every requested connection.
+    fn add(&self, connection: Connection, want: usize) -> bool {
+        let mut guard = match self.connections.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.len() >= want {
+            return false;
+        }
+        guard.push(connection);
+        true
+    }
+
+    /// Next shard for a new forwarded TCP connection, skipping closed
+    /// shards. Round-robin keeps flows spread across the pool.
+    fn next_connection(&self) -> Option<Connection> {
+        let guard = self.connections.lock().ok()?;
+        if guard.is_empty() {
+            return None;
+        }
+        let start = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        for i in 0..guard.len() {
+            let conn = &guard[(start + i) % guard.len()];
+            if conn.close_reason().is_none() {
+                return Some(conn.clone());
+            }
+        }
+        None
+    }
+
+    /// Shard for a UDP flow. The flow id is stable for the flow's life,
+    /// so hashing it keeps every datagram of a flow on one connection.
+    fn connection_for_flow(&self, flow_id: u32) -> Option<Connection> {
+        let guard = self.connections.lock().ok()?;
+        if guard.is_empty() {
+            return None;
+        }
+        let idx = (flow_id as usize) % guard.len();
+        for i in 0..guard.len() {
+            let conn = &guard[(idx + i) % guard.len()];
+            if conn.close_reason().is_none() {
+                return Some(conn.clone());
+            }
+        }
+        None
+    }
+}
+
 /// Forward a TCP connection over a bidirectional QUIC stream.
 ///
 /// Each direction transfers chunks without staging copies through a
@@ -195,6 +288,8 @@ impl ForwardingBackendTrait for QuicUserspaceBackend {
         default_listen_ip: Option<IpAddr>,
         accept_proxy_v2: bool,
     ) -> Result<()> {
+        let sessions: Arc<Mutex<HashMap<u64, Arc<SessionPool>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         while let Some(incoming) = endpoint.accept().await {
             let connection = match incoming.await {
                 Ok(connection) => connection,
@@ -204,10 +299,16 @@ impl ForwardingBackendTrait for QuicUserspaceBackend {
                 }
             };
             let auth = auth.clone();
+            let sessions = Arc::clone(&sessions);
             tokio::spawn(async move {
-                if let Err(error) =
-                    handle_server_connection(connection, auth, default_listen_ip, accept_proxy_v2)
-                        .await
+                if let Err(error) = handle_server_connection(
+                    connection,
+                    auth,
+                    default_listen_ip,
+                    accept_proxy_v2,
+                    &sessions,
+                )
+                .await
                 {
                     debug!(%error, "relay connection ended");
                 }
@@ -275,7 +376,37 @@ async fn connect_once(
     let connection = endpoint.connect(addr, &server_name)?.await?;
     info!(relay = %addr, "connected to relay server");
 
-    let accepted = exchange_publish_rules(&connection, rules, token).await?;
+    let shards = shard_count();
+    // Session id groups the primary connection and its shards; the
+    // server registers later connections under the same id and only
+    // binds listeners for the first one.
+    let session_id = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64 ^ (std::process::id() as u64) << 32)
+        .unwrap_or(0);
+    let mut shard_connections: Vec<Connection> = Vec::new();
+    for _ in 1..shards {
+        match endpoint.connect(addr.clone(), &server_name) {
+            Ok(connecting) => match connecting.await {
+                Ok(conn) => shard_connections.push(conn),
+                Err(error) => {
+                    warn!(%error, "shard connection failed, continuing with fewer shards")
+                }
+            },
+            Err(error) => warn!(%error, "shard connection failed, continuing with fewer shards"),
+        }
+    }
+    let total_shards = 1 + shard_connections.len();
+    if total_shards > 1 {
+        info!(
+            session = session_id,
+            shards = total_shards,
+            "client session sharded"
+        );
+    }
+
+    let accepted =
+        exchange_publish_rules(&connection, rules, token, session_id, 0, total_shards).await?;
     if !rules.is_empty() && accepted == 0 {
         connection.close(quinn::VarInt::from_u32(1), b"all publish rules rejected");
         return Err(Error::Protocol(
@@ -284,7 +415,11 @@ async fn connect_once(
     }
 
     let rules = Arc::new(rules.to_vec());
-    let tasks = vec![
+    // One flow table shared by every shard task: the server hashes each
+    // flow to exactly one shard, and insert-if-absent creation keeps a
+    // racing duplicate datagram from opening a second socket.
+    let client_flows: Arc<Mutex<HashMap<u32, ClientFlow>>> = Arc::new(Mutex::new(HashMap::new()));
+    let mut tasks = vec![
         tokio::spawn(run_client_streams(
             connection.clone(),
             Arc::clone(&rules),
@@ -294,8 +429,32 @@ async fn connect_once(
             connection.clone(),
             Arc::clone(&rules),
             send_proxy_v2,
+            Arc::clone(&client_flows),
         )),
     ];
+    for (index, shard) in shard_connections.iter().enumerate() {
+        let shard_index = index + 1;
+        match exchange_publish_rules(shard, &rules, token, session_id, shard_index, total_shards)
+            .await
+        {
+            Ok(_) => {}
+            Err(error) => {
+                warn!(%error, shard = shard_index, "shard publish exchange failed");
+                continue;
+            }
+        }
+        tasks.push(tokio::spawn(run_client_streams(
+            shard.clone(),
+            Arc::clone(&rules),
+            send_proxy_v2,
+        )));
+        tasks.push(tokio::spawn(run_client_datagrams(
+            shard.clone(),
+            Arc::clone(&rules),
+            send_proxy_v2,
+            Arc::clone(&client_flows),
+        )));
+    }
 
     connection.closed().await;
     for task in &tasks {
@@ -323,11 +482,17 @@ async fn exchange_publish_rules(
     connection: &Connection,
     rules: &[Publish],
     token: Option<&str>,
+    session_id: u64,
+    shard_index: usize,
+    total_shards: usize,
 ) -> Result<usize> {
     let (mut send, recv) = connection.open_bi().await?;
 
     let mut out = Vec::new();
     out.extend_from_slice(format!("{}\n", encode_auth_line(token)).as_bytes());
+    out.extend_from_slice(
+        format!("session {session_id} shard {shard_index} of {total_shards}\n").as_bytes(),
+    );
     for rule in rules {
         out.extend_from_slice(format!("{rule}\n").as_bytes());
     }
@@ -338,6 +503,24 @@ async fn exchange_publish_rules(
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::BrokenPipe, error))?;
 
     let mut recv = BufReader::with_capacity(8192, recv);
+    // Shard connections write no bind results; the primary exchange
+    // already decided which rules bound. Shards only need the auth
+    // outcome, which arrives as `err auth` or an immediate close.
+    if shard_index > 0 {
+        match tokio::time::timeout(Duration::from_secs(10), read_line(&mut recv)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => return Err(error.into()),
+            Err(_) => return Ok(rules.len()),
+        }
+        if matches!(
+            connection.close_reason(),
+            Some(quinn::ConnectionError::ApplicationClosed(close))
+                if &close.reason[..] == b"shard refused"
+        ) {
+            return Err(Error::Protocol("shard refused".to_owned()));
+        }
+        return Ok(rules.len());
+    }
     let mut accepted = 0;
     for (index, rule) in rules.iter().enumerate() {
         let line = read_line(&mut recv).await?;
@@ -499,8 +682,8 @@ async fn run_client_datagrams(
     connection: Connection,
     rules: Arc<Vec<Publish>>,
     send_proxy_v2: bool,
+    flows: Arc<Mutex<HashMap<u32, ClientFlow>>>,
 ) {
-    let flows: Arc<Mutex<HashMap<u32, ClientFlow>>> = Arc::new(Mutex::new(HashMap::new()));
     // Resolved target per rule, filled on first flow for that rule.
     // Resolving per flow put DNS on the first-datagram path every time.
     let mut resolved: HashMap<u32, SocketAddr> = HashMap::new();
@@ -576,23 +759,32 @@ async fn run_client_datagrams(
                     }
                 };
                 let socket = Arc::new(connected);
-                flows.lock().expect("client flow lock poisoned").insert(
-                    flow_id,
-                    ClientFlow {
-                        socket: Arc::clone(&socket),
-                        peer: effective_peer,
-                        last_seen: Instant::now(),
-                    },
-                );
-                trace!(rule_id, flow_id, target = %rule.target_host, "new UDP flow to local service");
-                spawn_client_udp_replies(
-                    connection.clone(),
-                    Arc::clone(&flows),
-                    rule_id,
-                    flow_id,
-                    Arc::clone(&socket),
-                );
-                socket
+                // Insert-if-absent: a duplicate datagram racing on
+                // another shard must reuse the existing socket instead
+                // of opening a second one for the same flow.
+                let mut guard = flows.lock().expect("client flow lock poisoned");
+                if let Some(existing) = guard.get(&flow_id) {
+                    Arc::clone(&existing.socket)
+                } else {
+                    guard.insert(
+                        flow_id,
+                        ClientFlow {
+                            socket: Arc::clone(&socket),
+                            peer: effective_peer,
+                            last_seen: Instant::now(),
+                        },
+                    );
+                    drop(guard);
+                    trace!(rule_id, flow_id, target = %rule.target_host, "new UDP flow to local service");
+                    spawn_client_udp_replies(
+                        connection.clone(),
+                        Arc::clone(&flows),
+                        rule_id,
+                        flow_id,
+                        Arc::clone(&socket),
+                    );
+                    socket
+                }
             }
         };
 
@@ -823,6 +1015,7 @@ async fn handle_server_connection(
     auth: Option<TokenConfig>,
     default_listen_ip: Option<IpAddr>,
     accept_proxy_v2: bool,
+    sessions: &Arc<Mutex<HashMap<u64, Arc<SessionPool>>>>,
 ) -> Result<()> {
     let remote = connection.remote_address();
     let (mut send, recv) = connection.accept_bi().await?;
@@ -873,14 +1066,107 @@ async fn handle_server_connection(
 
     let subject_label = subject.as_deref().unwrap_or("-");
 
-    // One publish rule per line until the client half-closes its send
-    // side.
-    let mut rules: Vec<std::result::Result<Publish, String>> = Vec::new();
+    // Read every control line first: auth was already consumed above,
+    // so these are the optional session line followed by publish rules.
+    let mut lines: Vec<String> = Vec::new();
     loop {
         let line = read_line(&mut recv).await?;
         if line.is_empty() {
             break;
         }
+        lines.push(line);
+    }
+    drop(recv);
+
+    // Optional session line: sharded clients send `session $id shard
+    // $index of $total` first. The first connection of a session binds
+    // listeners; later connections register as forwarding shards.
+    let mut session_id: Option<u64> = None;
+    let mut shard_index: usize = 0;
+    let mut total_shards: usize = 1;
+    if let Some(first) = lines.first()
+        && let Some(rest) = first.strip_prefix("session ")
+    {
+        let mut fields = rest.split_whitespace();
+        let parsed = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        );
+        if let (Some(id), Some("shard"), Some(idx), Some("of"), Some(total)) = parsed
+            && let (Ok(id), Ok(idx), Ok(total)) = (
+                id.parse::<u64>(),
+                idx.parse::<usize>(),
+                total.parse::<usize>(),
+            )
+        {
+            session_id = Some(id);
+            shard_index = idx;
+            total_shards = total.max(1);
+            lines.remove(0);
+        }
+    }
+
+    // A shard connection joins its session pool and forwards only; it
+    // must not bind listeners again.
+    let is_shard = session_id.is_some() && shard_index > 0;
+    let pool: Option<Arc<SessionPool>> = match session_id {
+        Some(id) => {
+            let mut sessions = sessions.lock().expect("session registry poisoned");
+            match sessions.get(&id) {
+                Some(existing) => Some(Arc::clone(existing)),
+                None => {
+                    let pool = SessionPool::new(connection.clone());
+                    sessions.insert(id, Arc::clone(&pool));
+                    Some(pool)
+                }
+            }
+        }
+        None => None,
+    };
+    if is_shard {
+        let registered = pool
+            .as_ref()
+            .map(|pool| pool.add(connection.clone(), total_shards))
+            .unwrap_or(false);
+        if !registered {
+            // Unknown session or pool already full: refuse so the client
+            // falls back to its primary connection only.
+            debug!(session = ?session_id, shard = shard_index, "shard registration refused");
+            let _ = send.finish();
+            connection.close(quinn::VarInt::from_u32(3), b"shard refused");
+            return Ok(());
+        }
+        info!(session = ?session_id, shard = shard_index, shards = total_shards, "shard registered");
+        // Shards write no bind results; the client counts them as accepted.
+        let _ = send.finish();
+        if let Some(pool) = &pool {
+            let state = pool
+                .udp_state
+                .lock()
+                .expect("pool udp state poisoned")
+                .clone();
+            let sockets = pool
+                .udp_sockets
+                .lock()
+                .expect("pool udp sockets poisoned")
+                .clone();
+            if let (Some(state), Some(sockets)) = (state, sockets) {
+                let reader = tokio::spawn(run_server_datagrams(connection.clone(), state, sockets));
+                pool.readers
+                    .lock()
+                    .expect("pool readers poisoned")
+                    .push(reader);
+            }
+        }
+        connection.closed().await;
+        return Ok(());
+    }
+
+    let mut rules: Vec<std::result::Result<Publish, String>> = Vec::new();
+    for line in &lines {
         let parsed = line.parse::<Publish>().map_err(|error| error.to_string());
         let parsed = match parsed {
             Ok(rule)
@@ -894,7 +1180,6 @@ async fn handle_server_connection(
         };
         rules.push(parsed);
     }
-    drop(recv);
 
     let mut bound: Vec<std::result::Result<BoundRule, String>> = Vec::with_capacity(rules.len());
     for rule in &rules {
@@ -952,6 +1237,7 @@ async fn handle_server_connection(
                 let protocol = bound_rule.protocol();
                 tasks.push(bound_rule.spawn(
                     connection.clone(),
+                    pool.clone(),
                     rule_id,
                     Arc::clone(&udp_state),
                     &mut udp_sockets,
@@ -967,16 +1253,51 @@ async fn handle_server_connection(
     }
 
     if !udp_sockets.is_empty() {
+        let sockets = Arc::new(udp_sockets);
+        if let Some(pool) = &pool {
+            *pool.udp_state.lock().expect("pool udp state poisoned") = Some(Arc::clone(&udp_state));
+            *pool.udp_sockets.lock().expect("pool udp sockets poisoned") =
+                Some(Arc::clone(&sockets));
+            // Late shards may already be registered; start their readers.
+            if let Ok(conns) = pool.connections.lock() {
+                let mut readers = Vec::new();
+                for conn in conns.iter().skip(1) {
+                    readers.push(tokio::spawn(run_server_datagrams(
+                        conn.clone(),
+                        Arc::clone(&udp_state),
+                        Arc::clone(&sockets),
+                    )));
+                }
+                *pool.readers.lock().expect("pool readers poisoned") = readers;
+            }
+        }
         tasks.push(tokio::spawn(run_server_datagrams(
             connection.clone(),
             Arc::clone(&udp_state),
-            Arc::new(udp_sockets),
+            sockets,
         )));
     }
 
     connection.closed().await;
     for task in &tasks {
         task.abort();
+    }
+    if let (Some(id), Some(pool)) = (session_id, &pool) {
+        if let Ok(mut readers) = pool.readers.lock() {
+            for reader in readers.drain(..) {
+                reader.abort();
+            }
+        }
+        // Close every shard so their forwarders exit with the session.
+        if let Ok(conns) = pool.connections.lock() {
+            for conn in conns.iter() {
+                conn.close(quinn::VarInt::from_u32(4), b"session closed");
+            }
+        }
+        sessions
+            .lock()
+            .expect("session registry poisoned")
+            .remove(&id);
     }
     info!(remote = %remote, subject = %subject_label, adverts = ?adverts, "client disconnected, listeners released");
     Ok(())
@@ -1010,6 +1331,7 @@ impl BoundRule {
     fn spawn(
         self,
         connection: Connection,
+        pool: Option<Arc<SessionPool>>,
         rule_id: u32,
         udp_state: Arc<Mutex<ServerUdpState>>,
         udp_sockets: &mut HashMap<u32, Arc<UdpSocket>>,
@@ -1018,6 +1340,7 @@ impl BoundRule {
         match self {
             BoundRule::Tcp(listener) => tokio::spawn(run_server_tcp_accepts(
                 connection,
+                pool,
                 rule_id,
                 listener,
                 accept_proxy_v2,
@@ -1026,6 +1349,7 @@ impl BoundRule {
                 udp_sockets.insert(rule_id, Arc::clone(&socket));
                 tokio::spawn(run_server_udp_socket(
                     connection,
+                    pool,
                     udp_state,
                     rule_id,
                     socket,
@@ -1072,6 +1396,7 @@ fn bind_error(error: &std::io::Error, listen_port: u16) -> String {
 
 async fn run_server_tcp_accepts(
     connection: Connection,
+    pool: Option<Arc<SessionPool>>,
     rule_id: u32,
     listener: Arc<TcpListener>,
     accept_proxy_v2: bool,
@@ -1090,7 +1415,10 @@ async fn run_server_tcp_accepts(
         let destination = tcp
             .local_addr()
             .unwrap_or_else(|_| listener.local_addr().unwrap());
-        let connection = connection.clone();
+        let connection = pool
+            .as_ref()
+            .and_then(|pool| pool.next_connection())
+            .unwrap_or_else(|| connection.clone());
         // Spawn a task to handle the TCP connection and forward it over QUIC.
         tokio::spawn(async move {
             // With accept_proxy_v2, the connection must open with a
@@ -1140,6 +1468,7 @@ async fn run_server_tcp_accepts(
 /// return to the real source address.
 async fn run_server_udp_socket(
     connection: Connection,
+    pool: Option<Arc<SessionPool>>,
     state: Arc<Mutex<ServerUdpState>>,
     rule_id: u32,
     socket: Arc<UdpSocket>,
@@ -1184,8 +1513,14 @@ async fn run_server_udp_socket(
                 };
                 trace!(rule_id, flow_id, %source, %peer, len = payload.len(), "forwarding datagram to client");
                 let data = encode_datagram(rule_id, flow_id, Some((peer, destination)), payload);
+                // Route by flow so every datagram of a flow stays on one
+                // shard connection; replies return on the same shard.
+                let target = pool
+                    .as_ref()
+                    .and_then(|pool| pool.connection_for_flow(flow_id))
+                    .unwrap_or_else(|| connection.clone());
                 if data.len() > max_len {
-                    max_len = connection
+                    max_len = target
                         .max_datagram_size()
                         .unwrap_or(FALLBACK_MAX_DATAGRAM);
                     if data.len() > max_len {
@@ -1193,7 +1528,7 @@ async fn run_server_udp_socket(
                         continue;
                     }
                 }
-                if let Err(error) = connection.send_datagram(Bytes::from(data)) {
+                if let Err(error) = target.send_datagram(Bytes::from(data)) {
                     debug!(rule_id, %error, "failed to send forwarded UDP datagram");
                 }
             }

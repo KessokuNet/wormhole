@@ -75,12 +75,19 @@ jobs:
                   "./dist/wormhole-${{ matrix.target }}" --help > /dev/null
                   file "./dist/wormhole-${{ matrix.target }}"
 
-            - name: Upload binary artifacts
+            - name: Upload binary artifact
               uses: actions/upload-artifact@v7
               with:
-                  path: |
-                      dist/wormhole-${{ matrix.target }}
-                      dist/wormhole-${{ matrix.target }}.sha256
+                  name: wormhole-${{ matrix.target }}
+                  path: dist/wormhole-${{ matrix.target }}
+                  archive: false
+                  if-no-files-found: error
+
+            - name: Upload checksum artifact
+              uses: actions/upload-artifact@v7
+              with:
+                  name: wormhole-${{ matrix.target }}.sha256
+                  path: dist/wormhole-${{ matrix.target }}.sha256
                   archive: false
                   if-no-files-found: error
 

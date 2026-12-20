@@ -34,6 +34,15 @@ const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
 fn transport_config() -> Arc<TransportConfig> {
     let mut config = TransportConfig::default();
     config.max_concurrent_bidi_streams(MAX_BIDI_STREAMS.into());
+    // Flow-control windows sized for high-BDP paths. Quinn's defaults
+    // (1.25 MiB per stream, tuned for 100 Mbps at 100 ms RTT) cap a
+    // single stream at roughly window/RTT, which dominated lossy-path
+    // bulk throughput. These values lift that ceiling by more than an
+    // order of magnitude; the connection receive window bounds total
+    // buffered data across all streams on the connection.
+    config.stream_receive_window((16u32 * 1024 * 1024).into());
+    config.receive_window((64u32 * 1024 * 1024).into());
+    config.send_window(64 * 1024 * 1024);
     config.datagram_receive_buffer_size(Some(DATAGRAM_RECEIVE_BUFFER_SIZE));
     config.keep_alive_interval(Some(KEEP_ALIVE_INTERVAL));
     // BBR seemed to work better than cubic for lossy paths, so we keep it by default

@@ -539,19 +539,23 @@ class Tunnel:
         self.procs = []  # (Popen, pgid) pairs; pgid may be None
         self.log_files = []
 
-    def _popen(self, argv, in_ns, logname, cwd=None):
+    def _popen(self, argv, in_ns, logname, cwd=None, env=None):
         log = open(os.path.join(self.tmpdir, logname), "wb")
         self.log_files.append(log)
         cmd = argv
         pgid = None
         if in_ns:
-            cmd = ["sudo", "-n", "ip", "netns", "exec", NS] + argv
+            # sudo strips the environment, so pass benchmark knobs
+            # explicitly via env(1) inside the namespace.
+            prefix = ["env"] + [f"{k}={v}" for k, v in (env or {}).items()]
+            cmd = ["sudo", "-n", "ip", "netns", "exec", NS] + prefix + argv
         p = subprocess.Popen(
             cmd,
             stdout=log,
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
             cwd=cwd,
+            env=env,
             start_new_session=True,
         )
         try:
@@ -612,6 +616,11 @@ class Tunnel:
         cert_dir = os.path.join(self.tmpdir, "certs")
         os.makedirs(cert_dir, exist_ok=True)
         relay = HOST_IP if self.use_ns else "127.0.0.1"
+        ab_env = {}
+        for key in ("WORMHOLE_CC", "WORMHOLE_STREAM_WINDOW", "WORMHOLE_RECV_WINDOW",
+                    "WORMHOLE_SEND_WINDOW", "WORMHOLE_INITIAL_MTU", "WORMHOLE_SHARDS"):
+            if key in os.environ:
+                ab_env[key] = os.environ[key]
         gen = subprocess.run(
             [
                 binpath,
@@ -646,6 +655,7 @@ class Tunnel:
             in_ns=False,
             logname="wormhole-server.log",
             cwd=cert_dir,
+            env=ab_env,
         )
         self._popen(
             [
@@ -665,6 +675,7 @@ class Tunnel:
             in_ns=self.use_ns,
             logname="wormhole-client.log",
             cwd=cert_dir,
+            env=ab_env,
         )
 
     def _chisel(self):
@@ -765,8 +776,11 @@ class Tunnel:
 
 PROFILES = [
     {"name": "ideal", "delay_ms": 0, "loss_pct": 0, "rate_kbit": 0},
+    {"name": "wan-5ms-1pct", "delay_ms": 5, "loss_pct": 1, "rate_kbit": 0},
+    {"name": "wan-25ms-1pct", "delay_ms": 25, "loss_pct": 1, "rate_kbit": 0},
     {"name": "wan-30ms-1pct", "delay_ms": 30, "loss_pct": 1, "rate_kbit": 0},
     {"name": "wan-50ms-2pct-20mbit", "delay_ms": 50, "loss_pct": 2, "rate_kbit": 20000},
+    {"name": "wan-100ms-1pct", "delay_ms": 100, "loss_pct": 1, "rate_kbit": 0},
 ]
 
 

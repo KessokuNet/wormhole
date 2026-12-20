@@ -36,7 +36,7 @@ pub enum Error {
     Protocol(String),
 
     #[error("invalid token: {0}")]
-    Jwt(#[from] jsonwebtoken::errors::Error),
+    Jwt(String),
 
     #[error("relay server rejected the token: {0}")]
     Unauthorized(String),

@@ -17,7 +17,6 @@ const BACKEND_ENV: &str = "WORMHOLE_BACKEND";
 const TLS_CERT_ENV: &str = "WORMHOLE_TLS_CERT";
 const TLS_KEY_ENV: &str = "WORMHOLE_TLS_KEY";
 const TOKEN_KEY_ENV: &str = "WORMHOLE_TOKEN_KEY";
-const TOKEN_KEY_ED25519_ENV: &str = "WORMHOLE_TOKEN_KEY_ED25519";
 const TOKEN_ISSUER_ENV: &str = "WORMHOLE_TOKEN_ISSUER";
 const TOKEN_AUDIENCE_ENV: &str = "WORMHOLE_TOKEN_AUDIENCE";
 const DEFAULT_LISTEN_IP_ENV: &str = "WORMHOLE_DEFAULT_LISTEN_IP";
@@ -103,14 +102,6 @@ pub struct ServerArgs {
     /// any port.
     #[arg(env = TOKEN_KEY_ENV, long = "token-key", value_name = "PATH")]
     token_key: Option<PathBuf>,
-    /// Legacy Ed25519 token signing public key file (PEM)
-    ///
-    /// Also accept Ed25519-signed tokens (the `EdDSA` JOSE
-    /// algorithm) next to `--token-key`, for rotation: clients can
-    /// be moved to ML-DSA-65 tokens one at a time, and this flag is
-    /// dropped once no Ed25519 tokens remain in use.
-    #[arg(env = TOKEN_KEY_ED25519_ENV, long = "token-key-ed25519", value_name = "PATH")]
-    token_key_ed25519: Option<PathBuf>,
     /// Required token issuer (`iss` claim)
     #[arg(env = TOKEN_ISSUER_ENV, long = "token-issuer", default_value = crypto::DEFAULT_TOKEN_ISSUER)]
     token_issuer: String,
@@ -147,7 +138,6 @@ pub async fn run(args: ServerArgs) -> Result<()> {
         tls_cert,
         tls_key,
         token_key,
-        token_key_ed25519,
         token_issuer,
         token_audience,
         default_listen_ip,
@@ -166,9 +156,7 @@ pub async fn run(args: ServerArgs) -> Result<()> {
     let store_dir = cert_dir.unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
     let store = CertStore::new(&store_dir);
     let use_store = tls_cert.is_none()
-        && (store_explicit
-            || store.has_token_public_key()
-            || (token_key.is_none() && token_key_ed25519.is_none()));
+        && (store_explicit || store.has_token_public_key() || token_key.is_none());
     let (identity, store_token_public_key) = if let (Some(cert), Some(key)) = (&tls_cert, &tls_key)
     {
         (load_cert_key(cert, key)?, None)
@@ -194,19 +182,14 @@ pub async fn run(args: ServerArgs) -> Result<()> {
         Some(path) => Some(read_public_key(path, "--token-key")?),
         None => store_token_public_key.clone(),
     };
-    let ed25519_public_key_pem = match &token_key_ed25519 {
-        Some(path) => Some(read_public_key(path, "--token-key-ed25519")?),
-        None => None,
-    };
-    let auth = if ml_dsa_public_key_pem.is_some() || ed25519_public_key_pem.is_some() {
+    let auth = if ml_dsa_public_key_pem.is_some() {
         let config = crypto::TokenConfig {
             ml_dsa_public_key_pem,
-            ed25519_public_key_pem,
             issuer: token_issuer,
             audience: token_audience,
         };
-        // A key in the wrong slot (or a malformed file) fails here,
-        // at startup, instead of rejecting every token at runtime.
+        // A malformed key file fails here, at startup, instead of
+        // rejecting every token at runtime.
         config.validate()?;
         if use_store {
             store.verify_client_token(&config)?;

@@ -1,13 +1,17 @@
 ---
 title: Quickstart
-description: "Publish a local service through wormhole in four steps."
+description: "Publish a local service through wormhole in four steps, with the OCI image or the wormhole binary."
 ---
 
 import { Callout } from 'fumadocs-ui/components/callout';
 import { Step, Steps } from 'fumadocs-ui/components/steps';
 
-
 Two processes: a relay server, and a client behind NAT that connects out to it and asks it to publish a port.
+
+The OCI path is recommended. It uses Linux host networking, so both containers share the host loopback interface and the client can reach the local service at `127.0.0.1:3000`. Use the Binary tab if you already have the binary, or if host networking is not available.
+
+<Tabs items={['OCI (recommended)', 'Binary']} persist>
+<Tab>
 
 <Steps>
 <Step>
@@ -18,7 +22,54 @@ python3 -m http.server 3000 --bind 127.0.0.1
 ```
 </Step>
 <Step>
-Start the relay server (default UDP port 4433). On first run it writes a cert store into the working directory: a CA, its server certificate, a token signing key, and a client token. Existing files are reused as is.
+Start the relay server in a container with host networking (default UDP port 4433). On first run it writes a cert store into the named volume: a CA, its server certificate, a token signing key, and a client token. Existing files are reused as is. Replace `docker` with `podman` if you use Podman:
+
+```sh
+docker volume create wormhole-certs
+docker run -d --name wormhole-relay --network host \
+  -e WORMHOLE_CERT_DIR=/certs \
+  -e WORMHOLE_TRANSPORT_BIND=127.0.0.1:4433 \
+  -v wormhole-certs:/certs \
+  ghcr.io/kessokunet/wormhole:main server
+```
+</Step>
+<Step>
+Start the client in a container with host networking, sharing the cert-store volume, to publish the service on relay port 8080:
+
+```sh
+docker run -d --name wormhole-client --network host \
+  -e WORMHOLE_CERT_DIR=/certs \
+  -e WORMHOLE_RELAY_ADDR=127.0.0.1:4433 \
+  -v wormhole-certs:/certs \
+  ghcr.io/kessokunet/wormhole:main client -p 8080:127.0.0.1:3000
+```
+</Step>
+<Step>
+Test the published port:
+
+```sh
+curl http://127.0.0.1:8080/
+```
+</Step>
+</Steps>
+
+Stop the containers with `docker rm -f wormhole-client wormhole-relay` to keep the volume, or add `-v` and remove the volume too. Host networking is Linux-only, so use the Binary tab on macOS or Windows.
+
+</Tab>
+<Tab>
+
+Both processes need the `wormhole` binary. See [Install](/docs/install) if it is not on your PATH yet.
+
+<Steps>
+<Step>
+Start a local service to publish, for example a basic Python HTTP server:
+
+```sh
+python3 -m http.server 3000 --bind 127.0.0.1
+```
+</Step>
+<Step>
+Start the relay server (default UDP port 4433). On first run it writes a cert store into the working directory: a CA, its server certificate, a token signing key, and a client token. Existing files are reused as is:
 
 ```sh
 wormhole server
@@ -40,10 +91,13 @@ curl http://127.0.0.1:8080/
 </Step>
 </Steps>
 
+</Tab>
+</Tabs>
+
 Expected: the directory listing from the Python server. The server log shows `client authenticated subject=wormhole-local` and a `TCP listener bound` line for port 8080. Stopping the client frees the published port.
 
 <Callout type="warn" title="Cert store token authorizes any port">
-Anyone who can read `client.token` can publish any port on this relay. Keep the cert dir private (the key files are written mode `0600`). For scoped tokens and explicit certificates, see [Authentication](/docs/authentication).
+Anyone who can read `client.token` can publish any port on this relay. Keep the cert store private. For scoped tokens and explicit certificates, see [Authentication](/docs/authentication).
 </Callout>
 
-On two machines, copy `ca.crt` and `client.token` from the cert store directory to the client machine, and run the client there with `--cert-dir $cert_dir`. Never copy `ca.key` or `token.key` to a client.
+On two machines, copy `ca.crt` and `client.token` to the client machine (never `ca.key` or `token.key`). Run the binary client with `--cert-dir $cert_dir`, or mount the files at `/certs` in the client container with `WORMHOLE_CERT_DIR=/certs`.

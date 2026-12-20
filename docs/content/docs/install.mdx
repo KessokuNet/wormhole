@@ -1,0 +1,147 @@
+---
+title: Install
+description: "Install wormhole from the prebuilt static binaries, a container image, or source."
+---
+
+import { Callout } from 'fumadocs-ui/components/callout';
+
+Wormhole ships as one static binary with no runtime dependencies. On Linux it is a musl build, so it runs on glibc and musl distributions alike.
+
+The install script is the same on Linux and macOS. It detects your platform, downloads the matching binary from [GitHub Releases](https://github.com/KessokuNet/wormhole/releases), verifies its SHA-256 checksum, and installs it. The tabs below only split where the steps differ by platform.
+
+<Callout type="warn" title="The install script is a convenience, not a recommendation to skip reading it">
+Piping `curl` into `sh` executes whatever the server returns, sight unseen. We provide the script only to save you typing the commands yourself. Read it before you run it, and run the version you read:
+
+```sh
+curl -fsSL https://wormhole.nijika.dev/install.sh -o install.sh
+less install.sh
+sh install.sh
+```
+
+The script is short. It should only download the binary and its checksum, verify the sum, and install the binary. If it does anything else, do not run it. You can skip the script entirely: the Manual download and Build from source tabs do the same job by hand.
+</Callout>
+
+<Tabs items={['Install script', 'Manual download', 'Build from source']} persist>
+<Tab>
+
+## Install script
+
+```sh
+curl -fsSL https://wormhole.nijika.dev/install.sh | sh
+```
+
+The script detects Linux or macOS on x86_64 or aarch64. It installs to `/usr/local/bin` (with `sudo` when that directory is not writable), or to `~/.local/bin` if sudo is unavailable. Run it again any time to update.
+
+To install a specific release, set `WORMHOLE_VERSION` to a tag or a bare version number (same thing):
+
+```sh
+curl -fsSL https://wormhole.nijika.dev/install.sh | WORMHOLE_VERSION=v0.1.0 sh
+# Bare version numbers work too:
+curl -fsSL https://wormhole.nijika.dev/install.sh | WORMHOLE_VERSION=0.1.0 sh
+```
+
+To install somewhere else, set `WORMHOLE_INSTALL_DIR`:
+
+```sh
+curl -fsSL https://wormhole.nijika.dev/install.sh | WORMHOLE_INSTALL_DIR=~/.local/bin sh
+```
+
+Verify what landed:
+
+```sh
+wormhole --version
+```
+
+Prefer to read the script first? Download it, read it, and run that copy yourself, as described at the top of this page.
+
+The binaries behind the script are published on every tagged release. Each release asset is a bare binary named `wormhole-$target`, with a `wormhole-$target.sha256` sidecar holding its SHA-256 sum:
+
+| Asset | Platform |
+|---|---|
+| `wormhole-x86_64-unknown-linux-musl` | Linux, x86_64 |
+| `wormhole-aarch64-unknown-linux-musl` | Linux, aarch64 (ARM64) |
+| `wormhole-x86_64-apple-darwin` | macOS, x86_64 |
+| `wormhole-aarch64-apple-darwin` | macOS, aarch64 (Apple Silicon) |
+
+</Tab>
+<Tab>
+
+## Manual download
+
+Download the asset for your platform and its `.sha256` sidecar from the [latest release](https://github.com/KessokuNet/wormhole/releases/latest), verify the sum, and install it.
+
+<Tabs items={['Linux', 'macOS']} persist>
+<Tab>
+
+Linux assets are `wormhole-x86_64-unknown-linux-musl` (x86_64) and `wormhole-aarch64-unknown-linux-musl` (aarch64). The example uses x86_64; substitute your platform's asset name.
+
+```sh
+curl -fsSLO https://github.com/KessokuNet/wormhole/releases/latest/download/wormhole-x86_64-unknown-linux-musl
+curl -fsSLO https://github.com/KessokuNet/wormhole/releases/latest/download/wormhole-x86_64-unknown-linux-musl.sha256
+sha256sum -c wormhole-x86_64-unknown-linux-musl.sha256
+sudo install -m 0755 wormhole-x86_64-unknown-linux-musl /usr/local/bin/wormhole
+```
+
+</Tab>
+<Tab>
+
+macOS assets are `wormhole-x86_64-apple-darwin` (Intel) and `wormhole-aarch64-apple-darwin` (Apple Silicon). The example uses Apple Silicon; substitute your platform's asset name.
+
+```sh
+curl -fsSLO https://github.com/KessokuNet/wormhole/releases/latest/download/wormhole-aarch64-apple-darwin
+curl -fsSLO https://github.com/KessokuNet/wormhole/releases/latest/download/wormhole-aarch64-apple-darwin.sha256
+shasum -a 256 -c wormhole-aarch64-apple-darwin.sha256
+sudo install -m 0755 wormhole-aarch64-apple-darwin /usr/local/bin/wormhole
+```
+
+On Apple Silicon, macOS may block the first run of a downloaded binary. Clear the quarantine attribute after installing:
+
+```sh
+xattr -d com.apple.quarantine /usr/local/bin/wormhole
+```
+
+</Tab>
+</Tabs>
+
+</Tab>
+<Tab>
+
+## Build from source
+
+<Tabs items={['Linux', 'macOS']} persist>
+<Tab>
+
+```sh
+git clone https://github.com/KessokuNet/wormhole.git
+cd wormhole
+cargo build --release
+sudo install -m 0755 target/release/wormhole /usr/local/bin/wormhole
+```
+
+</Tab>
+<Tab>
+
+Build with Cargo as on Linux. On Apple Silicon the binary runs natively; on Intel it runs under Rosetta if needed. macOS may block the first run, so clear the quarantine attribute after installing:
+
+```sh
+git clone https://github.com/KessokuNet/wormhole.git
+cd wormhole
+cargo build --release
+sudo install -m 0755 target/release/wormhole /usr/local/bin/wormhole
+xattr -d com.apple.quarantine /usr/local/bin/wormhole
+```
+
+</Tab>
+</Tabs>
+
+</Tab>
+</Tabs>
+
+## Container image
+
+The recommended way to run wormhole is the published OCI image, `ghcr.io/kessokunet/wormhole`. See [OCI (Docker/Podman)](/docs/deploying/oci) for the commands, including host networking on a single host.
+
+## Next steps
+
+- [Quickstart](/docs/quickstart): publish a local service through a relay server.
+- [Deploying](/docs/deploying): run the relay as a [systemd service](/docs/deploying/systemd) or in a container.

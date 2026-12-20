@@ -14,6 +14,7 @@ use crate::certstore::{CERT_DIR_ENV, CertStore};
 
 const RELAY_ADDR_ENV: &str = "WORMHOLE_RELAY_ADDR";
 const TOKEN_ENV: &str = "WORMHOLE_TOKEN";
+const TOKEN_FILE_ENV: &str = "WORMHOLE_TOKEN_FILE";
 const TLS_CA_ENV: &str = "WORMHOLE_TLS_CA";
 const INSECURE_SKIP_VERIFY_ENV: &str = "WORMHOLE_INSECURE_SKIP_VERIFY";
 const SEND_PROXY_V2_ENV: &str = "WORMHOLE_SEND_PROXY_V2";
@@ -41,11 +42,13 @@ pub struct ClientArgs {
     ///
     /// Defaults to the working directory. When a cert store is
     /// present there (`ca.crt` and `client.token`), it supplies
-    /// the trust root and, if `--token` is not given, the token.
+    /// the trust root and, if neither `--token-file` nor `--token`
+    /// is given, the token.
     /// An explicit `--cert-dir` additionally waits up to five
     /// seconds for a just-started server to write the store.
     /// `--tls-ca` and `--insecure-skip-verify` take precedence over
-    /// the store CA; `--token` takes precedence over the store token.
+    /// the store CA; `--token-file`/`--token` take precedence over
+    /// the store token.
     #[arg(
         env = CERT_DIR_ENV,
         long = "cert-dir",
@@ -76,9 +79,22 @@ pub struct ClientArgs {
     /// Can also be set with the `WORMHOLE_TOKEN` environment
     /// variable, which keeps it out of the process list. Required
     /// when the server runs with `--token-key`. Takes precedence
-    /// over the cert store token.
+    /// over the cert store token, but not over `--token-file`.
     #[arg(long = "token", env = TOKEN_ENV, value_name = "JWT")]
     token: Option<String>,
+    /// File holding the JWT for the relay server, minted with
+    /// `wormhole token mint`
+    ///
+    /// The file is read at startup and its contents trimmed. Use
+    /// this with a secret mount (for example Docker/Podman
+    /// `--secret` or a Compose `secrets:` mount, landing at
+    /// `/run/secrets/token`) so the token never appears in the
+    /// environment or process list. Can also be set with the
+    /// `WORMHOLE_TOKEN_FILE` environment variable, which holds the
+    /// path. Required when the server runs with `--token-key`.
+    /// Takes precedence over `--token` and the cert store token.
+    #[arg(long = "token-file", env = TOKEN_FILE_ENV, value_name = "PATH")]
+    token_file: Option<PathBuf>,
     /// Local QUIC transport bind address (UDP)
     ///
     /// This is only the local socket for the outbound QUIC connection;
@@ -131,6 +147,7 @@ pub async fn run(args: ClientArgs) -> Result<()> {
         insecure_skip_verify,
         tls_ca,
         token,
+        token_file,
         publish,
         send_proxy_v2,
     } = args;
@@ -138,8 +155,9 @@ pub async fn run(args: ClientArgs) -> Result<()> {
     // Resolve trust and token before binding the endpoint. The
     // cert store in the cert dir (explicit --cert-dir, or the
     // working directory by default) supplies ca.crt as the trust
-    // root and client.token when no --token is given; explicit
-    // --tls-ca/--token win. The store is only ever read here:
+    // root and client.token when no --token-file/--token is given;
+    // explicit --tls-ca wins for trust, and --token-file then
+    // --token win for the token. The store is only ever read here:
     // generating credentials is the server's job.
     let store_explicit = cert_dir.is_some();
     let store_dir = cert_dir.unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
@@ -148,7 +166,11 @@ pub async fn run(args: ClientArgs) -> Result<()> {
     // milliseconds (ca.crt first, client.token last). An explicit
     // store waits for both; the implicit CWD store only reads
     // what is already there.
-    if token.is_none() && store.client_token_path().is_none() && store_explicit {
+    if token_file.is_none()
+        && token.is_none()
+        && store.client_token_path().is_none()
+        && store_explicit
+    {
         tracing::info!(
             dir = %store_dir.display(),
             "waiting for cert store client token from a starting server"
@@ -158,14 +180,29 @@ pub async fn run(args: ClientArgs) -> Result<()> {
             std::thread::sleep(STORE_POLL);
         }
     }
-    let token = match (&token, store.client_token_path()) {
-        (Some(token), _) => Some(token.clone()),
-        (None, Some(_)) => {
+    let file_token = match &token_file {
+        Some(path) => {
+            let text = std::fs::read_to_string(path).map_err(|error| {
+                eyre!(error).wrap_err(format!("failed to read token file `{}`", path.display()))
+            })?;
+            let token = text.trim().to_owned();
+            if token.is_empty() {
+                return Err(eyre!("token file `{}` is empty", path.display()));
+            }
+            tracing::info!(path = %path.display(), "using client token from token file");
+            Some(token)
+        }
+        None => None,
+    };
+    let token = match (file_token, &token, store.client_token_path()) {
+        (Some(token), _, _) => Some(token),
+        (None, Some(token), _) => Some(token.clone()),
+        (None, None, Some(_)) => {
             let token = store.client_token()?;
             tracing::info!(dir = %store_dir.display(), "using client token from cert store");
             Some(token)
         }
-        (None, None) => None,
+        (None, None, None) => None,
     };
 
     let endpoint = if insecure_skip_verify {

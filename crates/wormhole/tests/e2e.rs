@@ -38,6 +38,7 @@ fn run_ok(args: &[&str]) -> String {
         .args(args)
         .env_remove("WORMHOLE_CERT_DIR")
         .env_remove("WORMHOLE_TOKEN")
+        .env_remove("WORMHOLE_TOKEN_FILE")
         .output()
         .expect("failed to run wormhole");
     assert!(
@@ -58,7 +59,10 @@ fn spawn_in(
     cert_dir: Option<&std::path::Path>,
 ) -> ChildGuard {
     let mut command = Command::new(bin());
-    command.args(args).env_remove("WORMHOLE_TOKEN");
+    command
+        .args(args)
+        .env_remove("WORMHOLE_TOKEN")
+        .env_remove("WORMHOLE_TOKEN_FILE");
     if let Some(token) = env_token {
         command.env("WORMHOLE_TOKEN", token);
     }
@@ -308,6 +312,67 @@ fn cli_end_to_end_with_tls_and_token_auth() {
 
     drop(client);
     std::thread::sleep(Duration::from_millis(300));
+
+    // A second client presents its token from a file instead of
+    // the environment, as with a secret mount. Its token authorizes
+    // a fresh listen port, since the first client's port is held by
+    // the server until it notices the disconnect.
+    let file_listen = free_tcp_port();
+    let file_token = run_ok(&[
+        "token",
+        "mint",
+        "--key",
+        &path("token.key"),
+        "--subject",
+        "e2e-file",
+        "--ttl",
+        "1h",
+        "--allow",
+        &format!("{file_listen}:127.0.0.1:{tcp_target}"),
+    ]);
+    // Not named client.token: that is the cert-store fallback name,
+    // and every client here runs in this directory.
+    let file_token_path = path("file-client.token");
+    std::fs::write(&file_token_path, format!("{}\n", file_token.trim())).unwrap();
+    let _file_client = spawn_in(
+        &[
+            "client".to_string(),
+            "--relay-addr".to_string(),
+            relay_addr.clone(),
+            "--tls-ca".to_string(),
+            path("ca.crt"),
+            "--token-file".to_string(),
+            file_token_path,
+            "-p".to_string(),
+            format!("{file_listen}:127.0.0.1:{tcp_target}"),
+        ],
+        None,
+        Some(&dir.0),
+        None,
+    );
+    let file_addr: SocketAddr = format!("127.0.0.1:{file_listen}").parse().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !try_tcp_echo(file_addr) {
+        assert!(
+            Instant::now() < deadline,
+            "token-file client rule never forwarded"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    drop(_file_client);
+    std::thread::sleep(Duration::from_millis(300));
+
+    // The dropped raw-token client's advert is released once the
+    // server notices the disconnect. Wait for the port to stop
+    // answering so the tokenless check below is not racing it.
+    let advert_deadline = Instant::now() + Duration::from_secs(10);
+    while try_tcp_echo(tcp_addr) {
+        assert!(
+            Instant::now() < advert_deadline,
+            "dropped client's advert never released"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
 
     // A tokenless client against the same server is rejected and exits.
     let mut bad_client = spawn_in(

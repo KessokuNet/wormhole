@@ -1,18 +1,30 @@
 ---
 title: "OCI (Docker/Podman)"
-description: "Run wormhole with the scratch container image: plain Docker or Podman commands, with or without Compose."
+description: "Run wormhole with the published scratch container image: plain Docker or Podman commands, host networking or published ports, with or without Compose."
 ---
 
-The `Containerfile` builds a fully static musl binary and ships it alone on scratch. The image runs unprivileged as uid/gid 65534.
+import { Callout } from 'fumadocs-ui/components/callout';
 
-```sh
-docker build -t wormhole:local .
-# Podman: podman build -t wormhole:local .
-```
+The OCI image is the recommended way to run wormhole. The `Containerfile` builds a fully static musl binary and ships it alone on scratch. CI publishes it to GHCR as `ghcr.io/kessokunet/wormhole` on every push to `main` and every `v*` tag. Use `main` for a current build, or pin a release version (for example `0.1.0`) for reproducible deployments. The image runs unprivileged as uid/gid 65534. Each container runs one job: `server` for the relay, or `client` next to your service.
+
+<Callout type="info" title="Recommended: pull the published image">
+The examples below pull the published image. To build locally, run `docker build -t wormhole:local .` (Podman: `podman build -t wormhole:local .`) and substitute `wormhole:local` for the GHCR reference.
+</Callout>
+
+## Networking
+
+Wormhole has only one reserved port: the QUIC transport. Published service ports are requested by the client at runtime and bound by the relay. How the containers reach each other and your service depends on the topology:
+
+- **Published ports (default, multi-host friendly):** each container is in its own network namespace. Publish the transport on the relay (`-p 4433:4433/udp`) and reach the client through the runtime's networking: a Compose service name, a container name, or the hostname the client dialed.
+- **Host networking (Linux, single host):** both containers share the host network namespace. No ports are published. The relay binds the transport on the host, the client dials `127.0.0.1`, and the client reaches a host service directly. This is the fastest path to a working tunnel on one machine. Docker and Podman support it on Linux only.
+
+  on macOS and Windows, use published ports.
 
 ## Without Compose
 
-Relay server with a cert-store volume (store mode):
+### Published ports
+
+Relay server with a cert-store volume (store mode). Clients dial `relay.example`, so the server certificate is issued for that name:
 
 ```sh
 docker volume create wormhole-certs
@@ -22,7 +34,7 @@ docker run -d --name wormhole-relay \
   -e WORMHOLE_TRANSPORT_BIND=0.0.0.0:4433 \
   -v wormhole-certs:/certs \
   -p 4433:4433/udp \
-  wormhole:local server
+  ghcr.io/kessokunet/wormhole:main server
 ```
 
 Client next to your service, sharing the volume:
@@ -32,22 +44,113 @@ docker run -d --name wormhole-client \
   -e WORMHOLE_CERT_DIR=/certs \
   -e WORMHOLE_RELAY_ADDR=relay.example:4433 \
   -v wormhole-certs:/certs \
-  wormhole:local client -p 8080:127.0.0.1:3000
+  ghcr.io/kessokunet/wormhole:main client -p 8080:127.0.0.1:3000
 ```
 
-On two machines, copy `ca.crt` and `client.token` from the relay volume to the client machine (never `ca.key` or `token.key`), and mount them at the client's cert dir. With explicit files instead of a store, mount the cert/key/token files and set `WORMHOLE_TLS_CERT`/`WORMHOLE_TLS_KEY`/`WORMHOLE_TOKEN_KEY` on the relay and `WORMHOLE_TLS_CA`/`WORMHOLE_TOKEN` on the client; see [Certificates](/docs/certificates) and [Authentication](/docs/authentication).
+The published port (8080) is bound by the relay inside its container. To reach it from outside, publish it on the relay run as well (`-p 8080:8080`).
 
-Scratch has no writable working directory, so store mode needs `WORMHOLE_CERT_DIR` pointed at a mounted volume. On Podman, bind-mounted host files keep host permissions and SELinux labels: make sure the files are readable by uid 65534 and relabeled (`chcon -t container_file_t ...`).
+On two machines, copy `ca.crt` and `client.token` from the relay volume to the client machine (never `ca.key` or `token.key`), mount them at the client's cert dir, and dial the hostname the certificate was issued for.
+
+With explicit files instead of a store, mount the cert/key/token files and set `WORMHOLE_TLS_CERT`/`WORMHOLE_TLS_KEY`/`WORMHOLE_TOKEN_KEY` on the relay and `WORMHOLE_TLS_CA`/`WORMHOLE_TOKEN_FILE` on the client. The raw token also works through `WORMHOLE_TOKEN`, but the file form is the one to use with secret mounts. See [Certificates](/docs/certificates) and [Authentication](/docs/authentication).
+
+<Callout type="info" title="Mount private key files as secrets">
+Mount private files with the runtime's secret mount instead of a bind mount or an env var: `--secret` with `docker run`/`podman secret`, or the `secrets:` block in Compose.
+
+Secret mounts land at a fixed path inside the container (for example `/run/secrets/wormhole_key`) with explicit owner and mode, so set the `WORMHOLE_TLS_*`/`WORMHOLE_TOKEN_KEY` env vars to those paths. Point `WORMHOLE_TOKEN_FILE` at the client token secret the same way.
+
+The image runs as uid/gid 65534, so give the secret that owner.
+
+Never pass key material or tokens via `-e` or `environment:`: env values show up in `docker inspect` and the process list.
+</Callout>
+
+### Host networking (single host)
+
+Both containers share the host network. The relay binds the transport on loopback, the client dials loopback, and the client reaches your service on the host directly. This matches the [Quickstart](/docs/quickstart) OCI tab:
+
+```sh
+docker volume create wormhole-certs
+docker run -d --name wormhole-relay --network host \
+  -e WORMHOLE_CERT_DIR=/certs \
+  -e WORMHOLE_TRANSPORT_BIND=127.0.0.1:4433 \
+  -v wormhole-certs:/certs \
+  ghcr.io/kessokunet/wormhole:main server
+
+docker run -d --name wormhole-client --network host \
+  -e WORMHOLE_CERT_DIR=/certs \
+  -e WORMHOLE_RELAY_ADDR=127.0.0.1:4433 \
+  -v wormhole-certs:/certs \
+  ghcr.io/kessokunet/wormhole:main client -p 8080:127.0.0.1:3000
+```
+
+With host networking the relay binds the published port (8080) on the host itself, so `curl http://127.0.0.1:8080/` reaches the service through the tunnel with no port publishing. The containers share the host's network privileges, so keep them on loopback-only binds unless you intend to expose the relay.
+
+Scratch has no writable working directory, so store mode needs `WORMHOLE_CERT_DIR` on a mounted volume.
+
+On Podman, bind-mounted files keep host permissions and SELinux labels: make them readable by uid 65534 and relabelled (`chcon -t container_file_t ...`). Named volumes inherit the image's ownership, so a fresh volume is writable by the relay.
 
 ## With Compose
 
-`compose.example.yml` in the repo root runs the relay and a client as sidecars, with a `whoami` service behind the client:
+Save this as `compose.yml` next to your services. It runs the relay and a client as sidecars, with a `whoami` service behind the client:
 
-```sh
-docker compose -f compose.example.yml up --build
-# Podman: podman compose -f compose.example.yml up --build
+```yaml
+services:
+  relay:
+    image: ghcr.io/kessokunet/wormhole:main
+    environment:
+      WORMHOLE_TRANSPORT_BIND: "0.0.0.0:4433"
+    command: ["server"]
+    ports:
+      - "4433:4433/udp" # QUIC transport
+      - "8080:8080" # published port requested by the client
+
+  whoami:
+    image: traefik/whoami
+
+  client:
+    image: ghcr.io/kessokunet/wormhole:main
+    environment:
+      WORMHOLE_RELAY_ADDR: "relay:4433"
+      WORMHOLE_INSECURE_SKIP_VERIFY: "true"
+    command: ["client", "-p", "8080:whoami:80"]
+    depends_on: [relay, whoami]
 ```
 
-Then visit `http://localhost:8080/` for the whoami response, proxied through the tunnel. The example ships with the no-authentication quickstart settings (ephemeral server certificate, unverified client) and `WORMHOLE_CERT_DIR` commented out. For store mode, uncomment the `volumes` lists and set `WORMHOLE_CERT_DIR=/certs` plus `WORMHOLE_TLS_HOSTNAME=relay` on the relay, and drop `WORMHOLE_INSECURE_SKIP_VERIFY` on the client. For explicit files, mount them under `./secrets` on the host and set the `WORMHOLE_TLS_*`/`WORMHOLE_TOKEN_KEY` vars as the comments in the file describe; `wormhole.env.example` lists the secret variables.
+Run it with either Docker Compose or Podman:
+
+```sh
+docker compose up
+# Podman: podman compose up
+```
+
+Then visit `http://localhost:8080/` for the whoami response, proxied through the tunnel.
+
+This example uses the no-authentication quickstart settings: the relay serves an ephemeral self-signed certificate and the client skips verification (`WORMHOLE_INSECURE_SKIP_VERIFY`). It is for trying the tunnel on one host, not for production.
+
+For authenticated runs, prefer the cert store. Mount one named volume at `/certs` in both services. The relay writes the CA, server certificate, token key, and client token into the volume on first run.
+
+Relay:
+
+- `WORMHOLE_CERT_DIR=/certs`
+- `WORMHOLE_TLS_HOSTNAME=relay`
+
+Client:
+
+- `WORMHOLE_CERT_DIR=/certs`
+- Remove `WORMHOLE_INSECURE_SKIP_VERIFY`
+
+For explicit certificate and token files instead, mount them into the containers.
+
+Relay:
+
+- `WORMHOLE_TLS_CERT`
+- `WORMHOLE_TLS_KEY`
+- `WORMHOLE_TOKEN_KEY`
+
+Client:
+
+- `WORMHOLE_TLS_CA`
+- `WORMHOLE_TOKEN_FILE`
+
+See [Certificates](/docs/certificates) and [Authentication](/docs/authentication). The annotated `compose.example.yml` in the repo root shows both variants, including commented `secrets` mounts.
 
 Publishing a port below 1024 needs a rootful run (for example `--user root`) or a raised unprivileged port range.

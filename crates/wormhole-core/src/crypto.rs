@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
+
 use ml_dsa::pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePrivateKey, EncodePublicKey};
 use ml_dsa::{
     Generate, Keypair, MlDsa65, Signature as MlDsaSignature, SignatureEncoding, Signer,
@@ -371,164 +371,51 @@ pub const DEFAULT_TOKEN_AUDIENCE: &str = "wormhole-relay";
 pub const DEFAULT_HOSTNAME: &str = "localhost";
 
 /// Verification side of token authentication, held by the relay server.
-/// The public keys alone verify tokens; signing stays with whoever
-/// mints them. One slot per accepted algorithm: the JOSE header
-/// `alg` selects the slot, so ML-DSA-65 and legacy Ed25519 tokens
-/// can be accepted at the same time during key rotation. A slot
-/// left empty rejects tokens of that algorithm.
+/// The public key alone verifies tokens; signing stays with whoever
+/// mints them. Tokens are ML-DSA-65 signed (FIPS 204). An empty key
+/// rejects every token.
 #[derive(Debug, Clone)]
 pub struct TokenConfig {
     /// ML-DSA-65 public key, PEM (`PUBLIC KEY`).
     pub ml_dsa_public_key_pem: Option<String>,
-    /// Legacy Ed25519 public key, PEM (`PUBLIC KEY`).
-    pub ed25519_public_key_pem: Option<String>,
     pub issuer: String,
     pub audience: String,
 }
 
 impl TokenConfig {
-    /// Config accepting tokens of one algorithm only.
-    pub fn single(alg: TokenAlg, public_key_pem: String, issuer: String, audience: String) -> Self {
-        let (ml_dsa_public_key_pem, ed25519_public_key_pem) = match alg {
-            TokenAlg::MlDsa65 => (Some(public_key_pem), None),
-            TokenAlg::Ed25519 => (None, Some(public_key_pem)),
-        };
-        Self {
-            ml_dsa_public_key_pem,
-            ed25519_public_key_pem,
-            issuer,
-            audience,
-        }
-    }
-
-    /// Public key PEM configured for `alg`, if any.
-    pub fn public_key_pem(&self, alg: TokenAlg) -> Option<&str> {
-        match alg {
-            TokenAlg::MlDsa65 => self.ml_dsa_public_key_pem.as_deref(),
-            TokenAlg::Ed25519 => self.ed25519_public_key_pem.as_deref(),
-        }
-    }
-
-    /// Check that every configured public key parses as its
-    /// algorithm, so a misconfigured slot fails at startup instead
-    /// of rejecting every token at runtime.
+    /// Check that the configured public key parses as ML-DSA-65, so a
+    /// bad key file fails at startup instead of rejecting every
+    /// token at runtime.
     pub fn validate(&self) -> Result<()> {
-        validate_public_key(TokenAlg::MlDsa65, self.ml_dsa_public_key_pem.as_deref())?;
-        validate_public_key(TokenAlg::Ed25519, self.ed25519_public_key_pem.as_deref())
+        let Some(public_key_pem) = self.ml_dsa_public_key_pem.as_deref() else {
+            return Ok(());
+        };
+        let der = pem_decode_block(public_key_pem)?;
+        MlDsaVerifyingKey::<MlDsa65>::from_public_key_der(&der).map_err(|error| {
+            Error::Protocol(format!("ML-DSA-65 public key is not valid: {error}"))
+        })?;
+        Ok(())
     }
 }
 
-fn validate_public_key(alg: TokenAlg, public_key_pem: Option<&str>) -> Result<()> {
-    let Some(public_key_pem) = public_key_pem else {
-        return Ok(());
-    };
-    match alg {
-        TokenAlg::MlDsa65 => {
-            let der = pem_decode_block(public_key_pem)?;
-            MlDsaVerifyingKey::<MlDsa65>::from_public_key_der(&der).map_err(|error| {
-                Error::Protocol(format!("ML-DSA-65 public key is not valid: {error}"))
-            })?;
-        }
-        TokenAlg::Ed25519 => {
-            DecodingKey::from_ed_pem(public_key_pem.as_bytes())?;
-        }
-    }
-    Ok(())
-}
-
-/// Signing algorithm for client tokens.
-///
-/// `MlDsa65` (FIPS 204, post-quantum) is the default for new tokens.
-/// `Ed25519` remains accepted when verifying, so tokens minted
-/// before the switch keep working during rotation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum TokenAlg {
-    #[default]
-    MlDsa65,
-    Ed25519,
-}
-
-impl TokenAlg {
-    /// JOSE `alg` header value for this algorithm.
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            TokenAlg::MlDsa65 => "ML-DSA-65",
-            TokenAlg::Ed25519 => "EdDSA",
-        }
-    }
-
-    /// Parse a JOSE `alg` header value. Anything outside the
-    /// allowlist is rejected, so algorithm confusion cannot downgrade
-    /// verification to an algorithm the server did not intend.
-    pub fn from_jose_str(alg: &str) -> Option<Self> {
-        match alg {
-            "ML-DSA-65" => Some(TokenAlg::MlDsa65),
-            "EdDSA" => Some(TokenAlg::Ed25519),
-            _ => None,
-        }
-    }
-}
-
-impl fmt::Display for TokenAlg {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl std::str::FromStr for TokenAlg {
-    type Err = String;
-
-    /// Parse a CLI algorithm name: `ML-DSA-65` (the default) or
-    /// `EdDSA` for legacy keys. Case-insensitive; `ed25519` is
-    /// accepted as a name for `EdDSA`.
-    fn from_str(alg: &str) -> std::result::Result<Self, Self::Err> {
-        if alg.eq_ignore_ascii_case("ML-DSA-65") {
-            Ok(TokenAlg::MlDsa65)
-        } else if alg.eq_ignore_ascii_case("EdDSA") || alg.eq_ignore_ascii_case("ed25519") {
-            Ok(TokenAlg::Ed25519)
-        } else {
-            Err(format!(
-                "unknown token signing algorithm `{alg}` (expected ML-DSA-65 or EdDSA)"
-            ))
-        }
-    }
-}
-
-/// Generate a signing key pair for minting tokens, as
-/// `(private_pem, public_pem)`. Defaults to ML-DSA-65. Keep the
-/// private key with the minter; give the relay server only the
-/// public key.
+/// Generate an ML-DSA-65 signing key pair for minting tokens, as
+/// `(private_pem, public_pem)`. Keep the private key with the
+/// minter; give the relay server only the public key.
 #[tracing::instrument(level = "info")]
 pub fn generate_signing_key() -> Result<(String, String)> {
-    generate_signing_key_for(TokenAlg::MlDsa65)
-}
-
-/// Generate a signing key pair for one specific algorithm.
-#[tracing::instrument(level = "info", skip(alg), fields(alg = %alg))]
-pub fn generate_signing_key_for(alg: TokenAlg) -> Result<(String, String)> {
-    info!(%alg, "generating signing key pair");
-    match alg {
-        TokenAlg::MlDsa65 => {
-            let signing_key = MlDsaSigningKey::<MlDsa65>::generate();
-            let private_der = signing_key.to_pkcs8_der().map_err(|error| {
-                Error::Protocol(format!("ML-DSA private key encoding failed: {error}"))
-            })?;
-            let public_der = signing_key
-                .verifying_key()
-                .to_public_key_der()
-                .map_err(|error| {
-                    Error::Protocol(format!("ML-DSA public key encoding failed: {error}"))
-                })?;
-            Ok((
-                pem_encode_block("PRIVATE KEY", private_der.as_bytes()),
-                pem_encode_block("PUBLIC KEY", public_der.as_bytes()),
-            ))
-        }
-        TokenAlg::Ed25519 => {
-            let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519)?;
-            Ok((key_pair.serialize_pem(), key_pair.public_key_pem()))
-        }
-    }
+    info!("generating ML-DSA-65 signing key pair");
+    let signing_key = MlDsaSigningKey::<MlDsa65>::generate();
+    let private_der = signing_key
+        .to_pkcs8_der()
+        .map_err(|error| Error::Protocol(format!("ML-DSA private key encoding failed: {error}")))?;
+    let public_der = signing_key
+        .verifying_key()
+        .to_public_key_der()
+        .map_err(|error| Error::Protocol(format!("ML-DSA public key encoding failed: {error}")))?;
+    Ok((
+        pem_encode_block("PRIVATE KEY", private_der.as_bytes()),
+        pem_encode_block("PUBLIC KEY", public_der.as_bytes()),
+    ))
 }
 
 /// Build claims for a new token. `expires_at` of `None` mints a
@@ -558,9 +445,8 @@ pub fn new_token_claims(
     }
 }
 
-/// Sign claims into a JWT with the given algorithm and a signing
-/// key in PEM (`ML-DSA-65` keys are PKCS#8, Ed25519 keys as produced
-/// by `generate_signing_key_for`).
+/// Sign claims into a JWT with an ML-DSA-65 signing key in PEM
+/// (PKCS#8, as produced by `generate_signing_key`).
 #[tracing::instrument(
     level = "info",
     skip(signing_key_pem, claims),
@@ -569,23 +455,13 @@ pub fn new_token_claims(
         iss = %claims.iss,
         aud = %claims.aud,
         exp = ?claims.exp,
-        alg = %alg,
+        alg = "ML-DSA-65",
         allow_rules = claims.allow.len(),
         legacy_rules = claims.publish.len()
     )
 )]
-pub fn mint_token(signing_key_pem: &str, claims: &TokenClaims, alg: TokenAlg) -> Result<String> {
-    info!(sub = %claims.sub, %alg, "signing token");
-    match alg {
-        TokenAlg::Ed25519 => {
-            let key = EncodingKey::from_ed_pem(signing_key_pem.as_bytes())?;
-            Ok(encode(&Header::new(Algorithm::EdDSA), claims, &key)?)
-        }
-        TokenAlg::MlDsa65 => mint_token_ml_dsa(signing_key_pem, claims),
-    }
-}
-
-fn mint_token_ml_dsa(signing_key_pem: &str, claims: &TokenClaims) -> Result<String> {
+pub fn mint_token(signing_key_pem: &str, claims: &TokenClaims) -> Result<String> {
+    info!(sub = %claims.sub, "signing token");
     let signing_key_der = pem_decode_block(signing_key_pem)?;
     let signing_key = MlDsaSigningKey::<MlDsa65>::from_pkcs8_der(&signing_key_der)
         .map_err(|error| Error::Protocol(format!("invalid ML-DSA signing key: {error}")))?;
@@ -608,15 +484,13 @@ fn mint_token_ml_dsa(signing_key_pem: &str, claims: &TokenClaims) -> Result<Stri
 }
 
 fn invalid_token_error() -> Error {
-    Error::Jwt(jsonwebtoken::errors::ErrorKind::InvalidToken.into())
+    Error::Jwt("invalid token".to_owned())
 }
 
-/// Verify a JWT against the configured public keys, issuer, and
-/// audience. The algorithm is read from the JOSE header and must be
-/// on the allowlist (`ML-DSA-65` or legacy `EdDSA`); the slot for
-/// that algorithm must be configured or verification fails.
-/// Expiry is enforced when the token carries an `exp`; a token
-/// without one never expires.
+/// Verify a JWT against the configured ML-DSA-65 public key, issuer,
+/// and audience. The JOSE header `alg` must be `ML-DSA-65`. Expiry
+/// is enforced when the token carries an `exp`; a token without one
+/// never expires.
 #[tracing::instrument(
     level = "info",
     skip(token, config),
@@ -624,47 +498,13 @@ fn invalid_token_error() -> Error {
 )]
 pub fn verify_token(token: &str, config: &TokenConfig) -> Result<TokenClaims> {
     info!(issuer = %config.issuer, audience = %config.audience, "verifying token");
-    match token_alg(token)? {
-        TokenAlg::Ed25519 => verify_token_ed25519(token, config),
-        TokenAlg::MlDsa65 => verify_token_ml_dsa(token, config),
+    if token_alg(token)? != "ML-DSA-65" {
+        return Err(invalid_token_error());
     }
-}
-
-fn token_alg(token: &str) -> Result<TokenAlg> {
-    let header_b64 = token.split('.').next().ok_or_else(invalid_token_error)?;
-    let header_bytes = URL_SAFE_NO_PAD
-        .decode(header_b64)
-        .map_err(|_| invalid_token_error())?;
-    let header: serde_json::Value =
-        serde_json::from_slice(&header_bytes).map_err(|_| invalid_token_error())?;
-    let alg = header
-        .get("alg")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(invalid_token_error)?;
-    TokenAlg::from_jose_str(alg).ok_or_else(invalid_token_error)
-}
-
-fn verify_token_ed25519(token: &str, config: &TokenConfig) -> Result<TokenClaims> {
-    let public_key_pem = config
-        .public_key_pem(TokenAlg::Ed25519)
-        .ok_or_else(invalid_token_error)?;
-    let key = DecodingKey::from_ed_pem(public_key_pem.as_bytes())?;
-    let mut validation = Validation::new(Algorithm::EdDSA);
-    validation.set_issuer(&[&config.issuer]);
-    validation.set_audience(&[&config.audience]);
-    // `exp` is optional in our tokens (null means never expires), so
-    // do not require it and check it manually below.
-    validation.required_spec_claims.remove("exp");
-    validation.validate_exp = false;
-    let claims = decode::<TokenClaims>(token, &key, &validation)?.claims;
-    check_expiry(&claims)?;
-    Ok(claims)
-}
-
-fn verify_token_ml_dsa(token: &str, config: &TokenConfig) -> Result<TokenClaims> {
     let (signing_input, signature_b64) = token.rsplit_once('.').ok_or_else(invalid_token_error)?;
     let public_key_pem = config
-        .public_key_pem(TokenAlg::MlDsa65)
+        .ml_dsa_public_key_pem
+        .as_deref()
         .ok_or_else(invalid_token_error)?;
     let public_key_der = pem_decode_block(public_key_pem)?;
     let verifying_key = MlDsaVerifyingKey::<MlDsa65>::from_public_key_der(&public_key_der)
@@ -675,12 +515,12 @@ fn verify_token_ml_dsa(token: &str, config: &TokenConfig) -> Result<TokenClaims>
     let encoded: &ml_dsa::EncodedSignature<MlDsa65> = signature_bytes
         .as_slice()
         .try_into()
-        .map_err(|_| Error::Jwt(jsonwebtoken::errors::ErrorKind::InvalidSignature.into()))?;
+        .map_err(|_| Error::Jwt("invalid signature".to_owned()))?;
     let signature = MlDsaSignature::<MlDsa65>::decode(encoded)
-        .ok_or_else(|| Error::Jwt(jsonwebtoken::errors::ErrorKind::InvalidSignature.into()))?;
+        .ok_or_else(|| Error::Jwt("invalid signature".to_owned()))?;
     verifying_key
         .verify(signing_input.as_bytes(), &signature)
-        .map_err(|_| Error::Jwt(jsonwebtoken::errors::ErrorKind::InvalidSignature.into()))?;
+        .map_err(|_| Error::Jwt("invalid signature".to_owned()))?;
 
     let payload_b64 = signing_input
         .split('.')
@@ -692,24 +532,32 @@ fn verify_token_ml_dsa(token: &str, config: &TokenConfig) -> Result<TokenClaims>
     let claims: TokenClaims =
         serde_json::from_slice(&payload).map_err(|_| invalid_token_error())?;
     if claims.iss != config.issuer {
-        return Err(Error::Jwt(
-            jsonwebtoken::errors::ErrorKind::InvalidIssuer.into(),
-        ));
+        return Err(Error::Jwt("invalid issuer".to_owned()));
     }
     if claims.aud != config.audience {
-        return Err(Error::Jwt(
-            jsonwebtoken::errors::ErrorKind::InvalidAudience.into(),
-        ));
+        return Err(Error::Jwt("invalid audience".to_owned()));
     }
     check_expiry(&claims)?;
     Ok(claims)
 }
 
+fn token_alg(token: &str) -> Result<String> {
+    let header_b64 = token.split('.').next().ok_or_else(invalid_token_error)?;
+    let header_bytes = URL_SAFE_NO_PAD
+        .decode(header_b64)
+        .map_err(|_| invalid_token_error())?;
+    let header: serde_json::Value =
+        serde_json::from_slice(&header_bytes).map_err(|_| invalid_token_error())?;
+    header
+        .get("alg")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(invalid_token_error)
+}
+
 fn check_expiry(claims: &TokenClaims) -> Result<()> {
     if claims.exp.is_some_and(|exp| exp <= now_unix()) {
-        return Err(Error::Jwt(
-            jsonwebtoken::errors::ErrorKind::ExpiredSignature.into(),
-        ));
+        return Err(Error::Jwt("expired signature".to_owned()));
     }
     Ok(())
 }
@@ -848,26 +696,20 @@ mod tests {
 
     #[test]
     fn token_mint_and_verify() {
-        // The default signing key is ML-DSA-65.
         let (private_pem, public_pem) = generate_signing_key().unwrap();
-        // A legacy Ed25519 pair, for the rotation test below.
-        let (legacy_private_pem, legacy_public_pem) =
-            generate_signing_key_for(TokenAlg::Ed25519).unwrap();
         let config = TokenConfig {
             ml_dsa_public_key_pem: Some(public_pem),
-            ed25519_public_key_pem: Some(legacy_public_pem),
             issuer: "wormhole".to_owned(),
             audience: "wormhole-relay".to_owned(),
         };
         config.validate().unwrap();
-        // A key in the wrong slot fails validation at startup.
-        let wrong_slot = TokenConfig {
-            ml_dsa_public_key_pem: Some(generate_signing_key_for(TokenAlg::Ed25519).unwrap().1),
-            ed25519_public_key_pem: None,
+        // A malformed public key fails validation at startup.
+        let invalid = TokenConfig {
+            ml_dsa_public_key_pem: Some("not a public key".to_owned()),
             issuer: "wormhole".to_owned(),
             audience: "wormhole-relay".to_owned(),
         };
-        assert!(wrong_slot.validate().is_err());
+        assert!(invalid.validate().is_err());
 
         let claims = new_token_claims(
             "alice",
@@ -876,7 +718,7 @@ mod tests {
             vec![parse_allow_rule("8080:127.0.0.1:80").unwrap()],
             Some(now_unix() + 3600),
         );
-        let token = mint_token(&private_pem, &claims, TokenAlg::MlDsa65).unwrap();
+        let token = mint_token(&private_pem, &claims).unwrap();
         // The JOSE header names the algorithm.
         let header_b64 = token.split('.').next().unwrap();
         let header: serde_json::Value =
@@ -892,7 +734,6 @@ mod tests {
         let expired = mint_token(
             &private_pem,
             &new_token_claims("alice", "wormhole", "wormhole-relay", vec![], Some(0)),
-            TokenAlg::MlDsa65,
         )
         .unwrap();
         assert!(verify_token(&expired, &config).is_err());
@@ -912,7 +753,6 @@ mod tests {
                 vec![],
                 Some(now_unix() + 3600),
             ),
-            TokenAlg::MlDsa65,
         )
         .unwrap();
         assert!(verify_token(&wrong_audience, &config).is_err());
@@ -921,38 +761,17 @@ mod tests {
         let never = mint_token(
             &private_pem,
             &new_token_claims("alice", "wormhole", "wormhole-relay", vec![], None),
-            TokenAlg::MlDsa65,
         )
         .unwrap();
         assert_eq!(verify_token(&never, &config).unwrap().exp, None);
 
-        // Legacy Ed25519 tokens still verify against the Ed25519
-        // slot, including no-expiry tokens minted before the switch.
-        let legacy = mint_token(
-            &legacy_private_pem,
-            &new_token_claims("alice", "wormhole", "wormhole-relay", vec![], None),
-            TokenAlg::Ed25519,
-        )
-        .unwrap();
-        assert_eq!(verify_token(&legacy, &config).unwrap().sub, "alice");
-
-        // An ML-DSA token does not verify against an Ed25519-only
-        // config, and vice versa.
-        let ed_only = TokenConfig::single(
-            TokenAlg::Ed25519,
-            config.ed25519_public_key_pem.clone().unwrap(),
-            "wormhole".to_owned(),
-            "wormhole-relay".to_owned(),
-        );
-        assert!(verify_token(&token, &ed_only).is_err());
-        assert!(verify_token(&legacy, &config).is_ok());
-        let ml_only = TokenConfig::single(
-            TokenAlg::MlDsa65,
-            config.ml_dsa_public_key_pem.clone().unwrap(),
-            "wormhole".to_owned(),
-            "wormhole-relay".to_owned(),
-        );
-        assert!(verify_token(&legacy, &ml_only).is_err());
+        // A token with no public key configured does not verify.
+        let no_key = TokenConfig {
+            ml_dsa_public_key_pem: None,
+            issuer: "wormhole".to_owned(),
+            audience: "wormhole-relay".to_owned(),
+        };
+        assert!(verify_token(&token, &no_key).is_err());
     }
 
     #[test]

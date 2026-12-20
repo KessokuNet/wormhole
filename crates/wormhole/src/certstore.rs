@@ -224,7 +224,7 @@ impl<'a> CertStore<'a> {
             }],
             None,
         );
-        let token = crypto::mint_token(signing_key_pem, &claims, crypto::TokenAlg::MlDsa65)
+        let token = crypto::mint_token(signing_key_pem, &claims)
             .map_err(|error| eyre!("minting cert store client token failed: {error}"))?;
         write_new(&path, &format!("{token}\n"), false)?;
         Ok(())

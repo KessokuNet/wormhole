@@ -45,8 +45,8 @@ enum Command {
     },
     /// Mint client tokens (JWT)
     ///
-    /// Tokens are signed with an ML-DSA-65 key from `token keygen`
-    /// (legacy Ed25519 keys take `--alg EdDSA`). The relay server
+    /// Tokens are signed with an ML-DSA-65 key from `token keygen`.
+    /// The relay server
     /// verifies them with the public key and binds only the publish
     /// rules a token authorizes.
     Token {

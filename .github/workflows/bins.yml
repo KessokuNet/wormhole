@@ -62,10 +62,11 @@ jobs:
                   CARGO_PROFILE_RELEASE_STRIP: "true"
               run: cargo build --release --locked --target ${{ matrix.target }} -p wormhole
 
-            - name: Stage binary
+            - name: Stage binary and checksum
               run: |
                   mkdir -p dist
                   cp "target/${{ matrix.target }}/release/wormhole" "dist/wormhole-${{ matrix.target }}"
+                  (cd dist && sha256sum "wormhole-${{ matrix.target }}" > "wormhole-${{ matrix.target }}.sha256")
 
             - name: Smoke test
               if: matrix.native
@@ -74,10 +75,12 @@ jobs:
                   "./dist/wormhole-${{ matrix.target }}" --help > /dev/null
                   file "./dist/wormhole-${{ matrix.target }}"
 
-            - name: Upload binary artifact
+            - name: Upload binary artifacts
               uses: actions/upload-artifact@v7
               with:
-                  path: dist/wormhole-${{ matrix.target }}
+                  path: |
+                      dist/wormhole-${{ matrix.target }}
+                      dist/wormhole-${{ matrix.target }}.sha256
                   archive: false
                   if-no-files-found: error
 
@@ -85,4 +88,4 @@ jobs:
               if: github.event_name == 'release'
               env:
                   GH_TOKEN: ${{ github.token }}
-              run: gh release upload "${{ github.ref_name }}" "dist/wormhole-${{ matrix.target }}" --clobber
+              run: gh release upload "${{ github.ref_name }}" "dist/wormhole-${{ matrix.target }}" "dist/wormhole-${{ matrix.target }}.sha256" --clobber

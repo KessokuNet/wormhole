@@ -1,6 +1,7 @@
 {
     "pages": [
         "index",
+        "install",
         "---Guides---",
         "quickstart",
         "certificates",

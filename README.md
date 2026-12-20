@@ -5,6 +5,22 @@ out to a relay server and asks it to publish ports. Traffic arriving on
 a published port reaches a local service on the client: TCP over QUIC
 streams, UDP over QUIC datagrams.
 
+## Install
+
+Download and install the static binary for your platform with the
+install script. It verifies the SHA-256 checksum before installing:
+
+```sh
+curl -fsSL https://wormhole.nijika.dev/install.sh | sh
+```
+
+Pin a version with `WORMHOLE_VERSION` (for example `WORMHOLE_VERSION=v0.1.0`)
+or pick a directory other than `/usr/local/bin` with
+`WORMHOLE_INSTALL_DIR`. Binaries, manual downloads, container images,
+and building from source are covered in
+`docs/content/docs/install.mdx`. Read `install.sh` before piping it to
+a shell if you prefer.
+
 ## Certificates
 
 The `key` subcommand writes PEM certificates and keys. Generate a CA,
@@ -25,8 +41,8 @@ as `--ca-cert/--ca-key` inputs too. Key files are written with mode
 
 ## Tokens
 
-A relay server can require client tokens (JWT, ML-DSA-65-signed;
-legacy Ed25519 tokens are accepted during key rotation). The
+A relay server can require client tokens (JWT, ML-DSA-65-signed).
+The
 server holds only the public key; whoever mints tokens holds the
 private key:
 
@@ -38,7 +54,8 @@ wormhole token mint --key token.key --subject alice --ttl 24h \
 
 Each `-p` rule is stored in the token in canonical form. The server is
 started with `--token-key token.pub`; clients present the token with
-`--token` or the `WORMHOLE_TOKEN` environment variable. The server
+`--token-file` / `WORMHOLE_TOKEN_FILE` (read from a file, for secret
+mounts) or with the raw value `--token` / `WORMHOLE_TOKEN`. The server
 binds only rules the token authorizes and rejects tokens that are
 missing, expired, or signed for another issuer or audience.
 
@@ -62,7 +79,7 @@ The client reads `ca.crt` and `client.token` from the same
 directory, so a single-machine setup needs no TLS or token flags.
 Across machines, copy `ca.crt` and `client.token` to the client
 (never `ca.key` or `token.key`). Explicit `--tls-cert`/`--tls-key`,
-`--tls-ca`, `--token`, and `--token-key` take precedence over the
+`--tls-ca`, `--token-file`, `--token`, and `--token-key` take precedence over the
 store. The client validates the server certificate against
 `--tls-ca` (repeat the flag for several roots; for a self-signed
 server certificate, pass that certificate file itself).

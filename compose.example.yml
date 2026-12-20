@@ -1,9 +1,14 @@
 # Example: wormhole relay and client as sidecars, with a whoami
 # service behind the client.
 #
+# The services pull the published image from GHCR
+# (ghcr.io/kessokunet/wormhole:main). To build locally instead,
+# uncomment the build block in each wormhole service and drop
+# --build from the command below (or keep it: build wins over pull).
+#
 # Run with either Docker Compose or Podman Compose:
 #
-#   docker compose -f compose.example.yml up --build
+#   docker compose -f compose.example.yml up
 #
 # Non-secret settings are inline below. Copy wormhole.env.example
 # to wormhole.env only to supply secrets (client token) or paths.
@@ -27,10 +32,10 @@
 
 services:
     relay:
-        build:
-            context: .
-            dockerfile: Containerfile
-        image: wormhole:local
+        image: ghcr.io/kessokunet/wormhole:main
+        # build:
+        #     context: .
+        #     dockerfile: Containerfile
         # Non-secret server settings inline. Explicit flags would
         # override these; wormhole.env can add or override values
         # such as certificate and token key paths.
@@ -78,10 +83,10 @@ services:
         image: traefik/whoami
 
     client:
-        build:
-            context: .
-            dockerfile: Containerfile
-        image: wormhole:local
+        image: ghcr.io/kessokunet/wormhole:main
+        # build:
+        #     context: .
+        #     dockerfile: Containerfile
         # The client reaches the relay by its compose service name
         # and forwards relay port 8080 to the whoami container by
         # name. The relay address is not secret, so it is inline;
@@ -94,15 +99,22 @@ services:
         env_file:
             - path: wormhole.env
               required: false
-        # Authenticated variant: put the CA certificate in
-        # ./secrets on the host and uncomment this secrets list.
-        # Also remove the WORMHOLE_INSECURE_SKIP_VERIFY line above
-        # and set WORMHOLE_TLS_CA=/run/secrets/ca_crt in wormhole.env.
+        # Authenticated variant: put the CA certificate and the
+        # client token in ./secrets on the host and uncomment this
+        # secrets list. Also remove the WORMHOLE_INSECURE_SKIP_VERIFY
+        # line above and set WORMHOLE_TLS_CA=/run/secrets/ca_crt and
+        # WORMHOLE_TOKEN_FILE=/run/secrets/client_token in
+        # wormhole.env. (The raw WORMHOLE_TOKEN also works, but the
+        # file form keeps the secret out of the environment.)
         # secrets:
         #     - source: ca_crt
         #       uid: "65534"
         #       gid: "65534"
         #       mode: 0444
+        #     - source: client_token
+        #       uid: "65534"
+        #       gid: "65534"
+        #       mode: 0440
         # volumes:
         #     - wormhole-certs:/certs
         command:
@@ -131,3 +143,5 @@ secrets:
         file: ./secrets/token.pub
     ca_crt:
         file: ./secrets/ca.crt
+    client_token:
+        file: ./secrets/client.token

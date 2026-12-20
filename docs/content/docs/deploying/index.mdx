@@ -1,12 +1,12 @@
 ---
 title: Deploying
-description: "How to run wormhole in production: systemd on a bastion, OCI containers with Docker or Podman, and Kubernetes."
+description: "How to run wormhole in production: the OCI container image, systemd on a bastion, and Kubernetes."
 ---
 
 Wormhole has one reserved port: the QUIC transport (`--transport-bind`, UDP 4433 by default). Everything else is a forwarded service port the client requests at runtime. Pick how you run the relay server (and optionally the client next to your service):
 
-- [systemd](/docs/deploying/systemd): one binary, one unit file. Best for a single-purpose bastion host.
-- [OCI (Docker/Podman)](/docs/deploying/oci): the scratch image from the `Containerfile`, with or without Compose.
+- [OCI (Docker/Podman)](/docs/deploying/oci): the recommended path. Pull the published scratch image from GHCR, or build it locally. Runs with or without Compose, with published ports or Linux host networking on a single host.
+- [systemd](/docs/deploying/systemd): one binary, one unit file. Best for a single-purpose bastion host that does not run containers.
 - [Kubernetes](/docs/deploying/kubernetes): For running wormhole at scale in a cluster.
 
 ## Before you deploy
@@ -16,9 +16,4 @@ Mint credentials first, then point the process at them. Two setups work:
 - **Cert store:** start the server with `--cert-dir $cert_dir` (or `WORMHOLE_CERT_DIR`) and it writes a CA, server certificate, token signing key, and client token on first run. Copy `ca.crt` and `client.token` to the client. See [Certificates](/docs/certificates) and [Authentication](/docs/authentication).
 - **Explicit files:** generate with `wormhole key generate-ca`, `wormhole key generate`, and `wormhole token keygen`/`token mint`, then pass `--tls-cert`/`--tls-key`/`--token-key` on the server and `--tls-ca`/`--token` on the client.
 
-Either way, the server needs a writable cert dir in store mode, and the container image runs as uid/gid 65534, so volumes and secret mounts must be readable by that user.
-
-## Notes
-
-- Publishing ports below 1024 needs a rootful run (for example `--user root` in a container) or a raised unprivileged port range on the host.
-- `RUST_LOG=trace` enables per-datagram tracing on both sides. The default level is `info`.
+Either way, the server needs a writable cert dir in store mode. The container image runs as uid/gid 65534, so mounts must be writable where the relay writes and readable where the client only reads.

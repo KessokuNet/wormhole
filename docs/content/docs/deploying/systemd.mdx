@@ -6,7 +6,10 @@ description: "Run the wormhole relay server as a systemd service on a bastion ho
 On the bastion, install the binary and credentials in system locations and run the relay as a system service, so it restarts on failure and starts at boot:
 
 ```sh
-# Built binary, from the repo root on a build machine:
+# Release binary, downloaded on the relay host:
+ssh $relay_host 'curl -fsSL https://wormhole.nijika.dev/install.sh | sh'
+
+# Or a built binary, from a build machine:
 cargo build --release
 scp target/release/wormhole $relay_host:/tmp/wormhole
 ssh $relay_host sudo install -m 0755 /tmp/wormhole /usr/local/bin/wormhole

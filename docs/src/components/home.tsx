@@ -240,10 +240,10 @@ export function Landing() {
                     </li>
                     <li className="card">
                         <h3 className="card-title">
-                            encrypted and future-ready
+                            secure and future-ready
                         </h3>
                         <p className="card-body">
-                            wormhole's QUIC tunnels are end-to-end encrypted
+                            wormhole's QUIC tunnels are encrypted
                             over TLS, with post-quantum ciphers
                             <sup>
                                 <Tooltip>

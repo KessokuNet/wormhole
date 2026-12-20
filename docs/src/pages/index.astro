@@ -3,7 +3,11 @@ import Layout from "@/layouts/Layout.astro";
 import { Home, Landing } from "@/components/home";
 ---
 
-<Layout title="wormhole" description="publish a port to literally anywhere">
+<Layout
+    title="wormhole"
+    subtitle="from localhost to globalhost"
+    description="publish a port to literally anywhere"
+>
     <Home client:load pathname={Astro.url.pathname} params={Astro.params}>
         <Landing client:load />
     </Home>

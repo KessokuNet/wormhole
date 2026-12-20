@@ -1,38 +1,43 @@
 {
-  "name": "wormhole-docs",
-  "private": true,
-  "type": "module",
-  "scripts": {
-    "dev": "astro dev",
-    "build": "astro build",
-    "preview": "astro preview",
-    "types:check": "astro sync && tsc --noEmit"
-  },
-  "dependencies": {
-    "@astrojs/react": "^7.1.9",
-    "@fontsource-variable/recursive": "^5.3.1",
-    "@fumadocs/astro": "0.5.0",
-    "astro": "^7.4.14",
-    "class-variance-authority": "^0.7.1",
-    "cn": "^0.5.2",
-    "fumadocs-core": "17.0.2",
-    "fumadocs-ui": "17.0.2",
-    "lucide-react": "^1.94.0",
-    "pele": "^1.13.0",
-    "radix-ui": "^1.9.1",
-    "react": "^19.3.1",
-    "react-dom": "^19.3.1",
-    "shadcn": "^4.24.1",
-    "tw-animate-css": "^1.5.0"
-  },
-  "devDependencies": {
-    "@tailwindcss/vite": "^4.3.5",
-    "@types/mdx": "^2.0.14",
-    "@types/react": "^19.3.3",
-    "@types/react-dom": "^19.3.0",
-    "@vitejs/plugin-react-swc": "4.3.3",
-    "tailwindcss": "^4.3.5",
-    "typescript": "^7.1.2",
-    "vite": "^8.4.4"
-  }
+    "name": "wormhole-docs",
+    "private": true,
+    "type": "module",
+    "scripts": {
+        "dev": "astro dev",
+        "build": "astro build && node scripts/og-tokens.mjs && astro build",
+        "og:tokens": "node scripts/og-tokens.mjs",
+        "og:check": "node scripts/og-tokens.mjs --check",
+        "preview": "astro preview",
+        "types:check": "astro sync && tsc --noEmit && node scripts/og-tokens.mjs --check"
+    },
+    "dependencies": {
+        "@astrojs/react": "^7.1.9",
+        "@fontsource-variable/recursive": "^5.3.1",
+        "@fumadocs/astro": "0.5.0",
+        "astro": "^7.4.14",
+        "class-variance-authority": "^0.7.1",
+        "cn": "^0.5.2",
+        "fumadocs-core": "17.0.2",
+        "fumadocs-ui": "17.0.2",
+        "lucide-react": "^1.94.0",
+        "pele": "^1.13.0",
+        "radix-ui": "^1.9.1",
+        "react": "^19.3.1",
+        "react-dom": "^19.3.1",
+        "shadcn": "^4.24.1",
+        "tw-animate-css": "^1.5.0"
+    },
+    "devDependencies": {
+        "@resvg/resvg-js": "^2.6.2",
+        "@tailwindcss/vite": "^4.3.5",
+        "@types/mdx": "^2.0.14",
+        "@types/node": "^26.6.12",
+        "@types/react": "^19.3.3",
+        "@types/react-dom": "^19.3.0",
+        "@vitejs/plugin-react-swc": "4.3.3",
+        "satori": "^0.67.1",
+        "tailwindcss": "^4.3.5",
+        "typescript": "^7.1.2",
+        "vite": "^8.4.4"
+    }
 }

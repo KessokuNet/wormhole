@@ -6,11 +6,15 @@ import recursiveMonoLatin from "@fontsource-variable/recursive/files/recursive-l
 
 interface Props {
     title: string;
+    subtitle?: string;
     description?: string;
     image?: string;
 }
 
-const { title, description, image } = Astro.props;
+const { title, subtitle, description, image = "/og.png" } = Astro.props;
+const metaDescription = [subtitle, description].filter(Boolean).join(". ");
+const ogImage = new URL(image, Astro.site ?? Astro.url).toString();
+const ogUrl = new URL(Astro.url.pathname, Astro.site ?? Astro.url).toString();
 ---
 
 <html lang="en" transition:animate="none">
@@ -33,23 +37,25 @@ const { title, description, image } = Astro.props;
         />
         <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
         <title>{title}</title>
-        {description && <meta name="description" content={description} />}
+        {metaDescription && (
+            <meta name="description" content={metaDescription} />
+        )}
         <meta property="og:title" content={title} />
-        {description && (
-            <meta property="og:description" content={description} />
+        {metaDescription && (
+            <meta property="og:description" content={metaDescription} />
         )}
         <meta property="og:type" content="website" />
-        <meta property="og:url" content={Astro.url} />
+        <meta property="og:url" content={ogUrl} />
         <meta
             name="twitter:card"
             content={image ? "summary_large_image" : "summary"}
         />
         <meta name="twitter:title" content={title} />
-        {description && (
-            <meta name="twitter:description" content={description} />
+        {metaDescription && (
+            <meta name="twitter:description" content={metaDescription} />
         )}
-        {image && <meta property="og:image" content={image} />}
-        {image && <meta name="twitter:image" content={image} />}
+        <meta property="og:image" content={ogImage} />
+        <meta name="twitter:image" content={ogImage} />
         <ClientRouter />
     </head>
     <body class="flex flex-col min-h-screen">

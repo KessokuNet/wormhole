@@ -9,7 +9,11 @@ Wormhole ships as one static binary with no runtime dependencies. On Linux it is
 
 The install script is the same on Linux and macOS. It detects your platform, downloads the matching binary from [GitHub Releases](https://github.com/KessokuNet/wormhole/releases), verifies its SHA-256 checksum, and installs it. The tabs below only split where the steps differ by platform.
 
-<Callout type="warn" title="The install script is a convenience, not a recommendation to skip reading it">
+<Callout type="warn" title="Always audit your shell scripts">
+
+We only provide this one-liner shell call as a convenience for users who want to quickly get started with
+wormhole.
+
 Piping `curl` into `sh` executes whatever the server returns, sight unseen. We provide the script only to save you typing the commands yourself. Read it before you run it, and run the version you read:
 
 ```sh
@@ -18,7 +22,9 @@ less install.sh
 sh install.sh
 ```
 
-The script is short. It should only download the binary and its checksum, verify the sum, and install the binary. If it does anything else, do not run it. You can skip the script entirely: the Manual download and Build from source tabs do the same job by hand.
+The script is short. It should only download the binary and its checksum, verify the sum, and install the binary. If it does anything else, do not run it.
+
+You may check the other installation methods below.
 </Callout>
 
 <Tabs items={['Install script', 'Manual download', 'Build from source']} persist>

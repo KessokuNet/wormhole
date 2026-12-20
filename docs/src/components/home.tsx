@@ -137,18 +137,28 @@ function TtyWord({ words }: { words: string[] }) {
             >
                 <span className="whitespace-nowrap">
                     {text || "\u200b"}
-                    <span
-                        aria-hidden
-                        className="tty-cursor"
-                    />
+                    <span aria-hidden className="tty-cursor" />
                 </span>
             </span>
         </>
     );
 }
 
+const installLines = [
+    "# one-liner (audit it first: https://wormhole.nijika.dev/install.sh)",
+    "curl -fsSL https://wormhole.nijika.dev/install.sh | sh",
+    "",
+    "# or pull the OCI image",
+    "docker run ghcr.io/kessokunet/wormhole:main server",
+];
+
 export function Landing() {
     const [fontsReady, setFontsReady] = useState(false);
+
+    useEffect(() => {
+        document.documentElement.classList.add("landing-snap");
+        return () => document.documentElement.classList.remove("landing-snap");
+    }, []);
 
     useEffect(() => {
         let cancelled = false;
@@ -177,147 +187,181 @@ export function Landing() {
 
     return (
         <TooltipProvider>
-        <div className="mx-auto w-full max-w-2xl px-4 pb-24 sm:px-6">
-            <section
-                className={`pt-16 text-center sm:pt-24 ${fontsReady ? "hero-fonts-ready" : "hero-fonts-pending"}`}
-            >
-                <h1 className="hero-title">
-                    <span className="block">from localhost</span>
-                    <span className="block">
-                        to <TtyWord words={heroWords} />
-                    </span>
-                </h1>
-                <p className="mx-auto mt-5 max-w-2xl font-mono text-lg leading-relaxed text-fd-muted-foreground">
-                    publish a port to literally anywhere.
-                </p>
-                <div className="mt-8 flex flex-col items-center gap-3">
-                    <a
-                        href="/docs/quickstart"
-                        className="cta-button"
-                    >
-                        get started
-                    </a>
-                    {/*<code className="rounded-lg border border-fd-border bg-fd-card px-4 py-2.5 font-mono text-sm text-fd-foreground">
+            <div className="mx-auto w-full max-w-2xl px-4 sm:px-6">
+                <section
+                    className={`landing-snap-section flex min-h-[calc(100svh-3.5rem)] flex-col justify-center pt-8 pb-10 text-center sm:pt-12 ${fontsReady ? "hero-fonts-ready" : "hero-fonts-pending"}`}
+                >
+                    <h1 className="hero-title">
+                        <span className="block">from localhost</span>
+                        <span className="block">
+                            to <TtyWord words={heroWords} />
+                        </span>
+                    </h1>
+                    <p className="mx-auto mt-5 max-w-2xl font-mono text-lg leading-relaxed text-fd-muted-foreground">
+                        publish a port to literally anywhere.
+                    </p>
+                    <div className="mt-8 flex flex-col items-center gap-3">
+                        <a href="/docs/quickstart" className="cta-button">
+                            get started
+                        </a>
+                        {/*<code className="rounded-lg border border-fd-border bg-fd-card px-4 py-2.5 font-mono text-sm text-fd-foreground">
                         wormhole client -p 8080:127.0.0.1:3000
                     </code>*/}
-                </div>
-            </section>
+                    </div>
+                </section>
 
-            <section aria-label="Features" className="mt-14">
-                <ul className="grid list-none gap-4 p-0 sm:grid-cols-2">
-                    <li className="card">
-                        <h3 className="card-title">
-                            blazingly fast
-                        </h3>
-                        <p className="card-body">
-                            written in Rust, wormhole manages threads and memory
-                            efficiently, and also uses QUIC for low-latency
-                            transport. it can handle hundreds of concurrent
-                            connections on a single relay server
-                            <sup>
-                                <Tooltip>
-                                    <TooltipTrigger asChild>
-                                        <button
-                                            type="button"
-                                            aria-label="Footnote 1"
-                                            className="footnote-link"
-                                        >
-                                            [1]
-                                        </button>
-                                    </TooltipTrigger>
-                                    <TooltipContent className="footnote-tooltip">
-                                        through local loopback benchmarks
-                                        against echo/sink services; see{" "}
-                                        <code className="tooltip-code">
-                                            benches/benchmark.py
-                                        </code>{" "}
-                                        in the repository.
-                                    </TooltipContent>
-                                </Tooltip>
-                            </sup>
-                            .
-                        </p>
-                    </li>
-                    <li className="card">
-                        <h3 className="card-title">
-                            secure and future-ready
-                        </h3>
-                        <p className="card-body">
-                            wormhole's QUIC tunnels are encrypted
-                            over TLS, with post-quantum ciphers
-                            <sup>
-                                <Tooltip>
-                                    <TooltipTrigger asChild>
-                                        <button
-                                            type="button"
-                                            aria-label="Footnote 2"
-                                            className="footnote-link"
-                                        >
-                                            [2]
-                                        </button>
-                                    </TooltipTrigger>
-                                    <TooltipContent className="footnote-tooltip">
-                                        QUIC over TLS 1.3 with ML-DSA-65 signed
-                                        client tokens; see{" "}
-                                        <a
-                                            href="/docs/authentication"
-                                            className="tooltip-link"
-                                        >
-                                            authentication
-                                        </a>
-                                        .
-                                    </TooltipContent>
-                                </Tooltip>
-                            </sup>
-                            .
-                        </p>
-                    </li>
-                    <li className="card sm:col-span-2">
-                        <h3 className="card-title">
-                            forward from anywhere
-                        </h3>
-                        <p className="card-body">
-                            no more port-forwarding on vendor router boxes, no
-                            more begging your ISP for a public /32, and no more
-                            CGNAT headaches. wormhole punches through NAT and
-                            reaches out to a relay server, which publishes your
-                            service on the public internet or a private site
-                            <sup>
-                                <Tooltip>
-                                    <TooltipTrigger asChild>
-                                        <button
-                                            type="button"
-                                            aria-label="Footnote 3"
-                                            className="footnote-link"
-                                        >
-                                            [3]
-                                        </button>
-                                    </TooltipTrigger>
-                                    <TooltipContent className="footnote-tooltip">
-                                        provided the client can access the relay server. see{" "}
-                                        <a
-                                            href="/docs/quickstart"
-                                            className="tooltip-link"
-                                        >
-                                            quickstart
-                                        </a>{" "}
-                                        and{" "}
-                                        <a
-                                            href="/docs#architecture"
-                                            className="tooltip-link"
-                                        >
-                                            architecture
-                                        </a>
-                                        .
-                                    </TooltipContent>
-                                </Tooltip>
-                            </sup>
-                            .
-                        </p>
-                    </li>
-                </ul>
-            </section>
-            {/*
+                <section
+                    aria-label="Features"
+                    className="landing-snap-section flex min-h-[calc(100svh-3.5rem)] flex-col justify-center py-10"
+                >
+                    <div className="mb-6 text-center">
+                        <h2 className="font-mono text-2xl font-semibold tracking-tight sm:text-3xl">
+                            why wormhole
+                        </h2>
+                    </div>
+                    <ul className="grid list-none gap-4 p-0 sm:grid-cols-2">
+                        <li className="card">
+                            <h3 className="card-title">robust</h3>
+                            <p className="card-body">
+                                written in Rust. QUIC keeps latency low. One
+                                relay server handles hundreds of concurrent
+                                connections
+                                <sup>
+                                    <Tooltip>
+                                        <TooltipTrigger asChild>
+                                            <button
+                                                type="button"
+                                                aria-label="Footnote 1"
+                                                className="footnote-link"
+                                            >
+                                                [1]
+                                            </button>
+                                        </TooltipTrigger>
+                                        <TooltipContent className="footnote-tooltip">
+                                            bulk transfers may be slower: QUIC
+                                            and TLS add overhead. use wormhole
+                                            when public L3 is not available.
+                                        </TooltipContent>
+                                    </Tooltip>
+                                </sup>
+                                .
+                            </p>
+                        </li>
+                        <li className="card">
+                            <h3 className="card-title">
+                                secure and future-ready
+                            </h3>
+                            <p className="card-body">
+                                encrypted with TLS. post-quantum ciphers
+                                <sup>
+                                    <Tooltip>
+                                        <TooltipTrigger asChild>
+                                            <button
+                                                type="button"
+                                                aria-label="Footnote 2"
+                                                className="footnote-link"
+                                            >
+                                                [2]
+                                            </button>
+                                        </TooltipTrigger>
+                                        <TooltipContent className="footnote-tooltip">
+                                            QUIC over TLS 1.3. client tokens are
+                                            ML-DSA-65 signed. see{" "}
+                                            <a
+                                                href="/docs/authentication"
+                                                className="tooltip-link"
+                                            >
+                                                authentication
+                                            </a>
+                                            .
+                                        </TooltipContent>
+                                    </Tooltip>
+                                </sup>
+                                .
+                            </p>
+                        </li>
+                        <li className="card sm:col-span-2">
+                            <h3 className="card-title">
+                                forward from anywhere
+                            </h3>
+                            <p className="card-body">
+                                no router port forwarding. no public /32 from
+                                your ISP. no CGNAT headaches.
+                                <br />
+                                <br />
+                                wormhole reaches out through NAT to a relay
+                                server. the relay publishes your service to the
+                                internet or a private site.
+                                <br />
+                                <br />
+                                the relay is an anonymizing reverse proxy.
+                                callers only see the relay. your service has no
+                                public address. it opens no inbound ports for
+                                the internet to scan.
+                                <sup>
+                                    <Tooltip>
+                                        <TooltipTrigger asChild>
+                                            <button
+                                                type="button"
+                                                aria-label="Footnote 3"
+                                                className="footnote-link"
+                                            >
+                                                [3]
+                                            </button>
+                                        </TooltipTrigger>
+                                        <TooltipContent className="footnote-tooltip">
+                                            the client must be able to reach the
+                                            relay server to start advertising.
+                                            see{" "}
+                                            <a
+                                                href="/docs/quickstart"
+                                                className="tooltip-link"
+                                            >
+                                                quickstart
+                                            </a>{" "}
+                                            and{" "}
+                                            <a
+                                                href="/docs#architecture"
+                                                className="tooltip-link"
+                                            >
+                                                architecture
+                                            </a>
+                                            .
+                                        </TooltipContent>
+                                    </Tooltip>
+                                </sup>
+                                .
+                            </p>
+                        </li>
+                    </ul>
+                </section>
+                <section
+                    aria-label="Install"
+                    className="landing-snap-section flex min-h-[calc(100svh-3.5rem)] flex-col items-center justify-center py-10 text-center"
+                >
+                    <h2 className="font-mono text-2xl font-semibold tracking-tight sm:text-3xl">
+                        install wormhole
+                    </h2>
+                    <p className="mx-auto mt-3 max-w-xl text-fd-muted-foreground">
+                        one static binary, no runtime dependencies. or pull the
+                        OCI image. both are verified before they run.
+                    </p>
+                    <div className="mt-6 w-full max-w-xl text-left">
+                        <TermCard title="install" lines={installLines} />
+                    </div>
+                    <div className="mt-6 flex flex-wrap items-center justify-center gap-4">
+                        <a href="/docs/install" className="cta-button">
+                            full install guide
+                        </a>
+                        <a
+                            href="/docs/quickstart"
+                            className="text-sm text-fd-primary underline-offset-4 hover:underline"
+                        >
+                            quickstart
+                        </a>
+                    </div>
+                </section>
+                {/*
             <section
                 aria-label="Terminal examples"
                 className="mt-14 grid gap-4"
@@ -328,7 +372,7 @@ export function Landing() {
                 />
                 <TermCard title="terminal - client" lines={clientLines} />
             </section>*/}
-        </div>
+            </div>
         </TooltipProvider>
     );
 }

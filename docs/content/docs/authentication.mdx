@@ -204,9 +204,8 @@ Move the old `wormhole.crt` and `wormhole.key` aside (generation never overwrite
 ## Across multiple machines
 
 A real production use case is to run the relay server on a bastion node with a public IP address, and the client behind a private network with (CG)NAT/firewall.
-The relay server accepts connections on its public IP and forwards them to the client, which encapsulates L4 packets over QUIC.
 
-See [Architecture](/docs#architecture) for the diagram of a bastion relay in front of a private network.
+The relay server accepts connections on its public IP and forwards them to the client, which encapsulates L4 packets over QUIC.
 
 In this scenario, the bastion relay is the only one with a reachable public IP address, the client behind the private network can reach out to it and advertise its services, and can also forward other neighbouring hosts' services through the same tunnel.
 

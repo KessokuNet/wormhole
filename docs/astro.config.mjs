@@ -29,6 +29,7 @@ const swcReact = reactSwc({
 });
 
 export default defineConfig({
+    site: "https://wormhole.nijika.dev",
     integrations: [
         react(),
         fumadocs({

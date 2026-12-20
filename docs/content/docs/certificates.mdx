@@ -3,6 +3,8 @@ title: Certificates
 description: "TLS certificates for wormhole: the cert store, manual CA issuance, and trusting a self-signed server certificate."
 ---
 
+import { Callout } from 'fumadocs-ui/components/callout';
+
 ### Cert store
 Given `--cert-dir $cert_dir` (or `WORMHOLE_CERT_DIR`, default the
 working directory), the relay server provisions its credentials
@@ -18,10 +20,14 @@ there on first run:
 Existing files are reused as is and never overwritten, so a store
 directory can hold credentials created by hand with
 `key generate-ca`/`key generate` and `token keygen`, and the
-server completes any missing files. The server certificate names
+server completes any missing files.
+
+The server certificate names
 come from `--tls-hostname` (repeatable) plus loopback names for
 loopback binds; pass the public hostname the client dials, for
-example `--tls-hostname $relay_host`. A client sharing the store
+example `--tls-hostname $relay_host`.
+
+A client sharing the store
 needs no flags: it trusts `ca.crt` and presents `client.token`
 unless `--tls-ca`/`--token` override them. Across machines, copy
 `ca.crt` and `client.token` only.
@@ -86,13 +92,7 @@ presents it during the handshake, chain validation succeeds
 against the stored copy and the certificate names are then checked
 against the dialed relay address, exactly as with a CA-signed leaf.
 
-Two consequences are worth knowing:
 
-- Trust rests entirely on how the certificate file reaches Node B.
-  Generate it on Node B and copy the certificate to Node A, or copy
-  it back from Node A over a trusted channel (for example `scp`).
-  A certificate fetched from an untrusted source proves nothing.
-- Rotating the relay keypair means redistributing the new
-  certificate to every client and restarting each client. With a
-  CA, clients keep trusting `ca.crt` and only the relay's leaf
-  rotates.
+<Callout type="info" title="Rotating the relay keypair">
+With a self-signed server certificate as the trust root, rotation means redistributing the new certificate to every client and restarting each client. With a CA, clients keep trusting `ca.crt` and only the relay's leaf rotates.
+</Callout>

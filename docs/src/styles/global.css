@@ -281,6 +281,10 @@ html > body[data-scroll-locked] {
         @apply inline-flex items-center rounded-lg bg-fd-primary px-5 py-2.5 text-sm font-medium text-fd-primary-foreground transition-opacity hover:opacity-90 focus-visible:ring-2 focus-visible:ring-fd-ring focus-visible:outline-none;
     }
 
+    .cta-button-secondary {
+        @apply inline-flex items-center gap-2 rounded-lg border border-fd-border bg-fd-card px-5 py-2.5 text-sm font-medium text-fd-foreground transition-colors hover:bg-fd-accent hover:text-fd-accent-foreground focus-visible:ring-2 focus-visible:ring-fd-ring focus-visible:outline-none;
+    }
+
     .hero-title {
         @apply text-center font-mono text-5xl leading-[1.15] font-semibold tracking-tight text-balance sm:text-6xl;
     }

@@ -200,9 +200,23 @@ export function Landing() {
                     <p className="mx-auto mt-5 max-w-2xl font-mono text-lg leading-relaxed text-fd-muted-foreground">
                         publish a port to literally anywhere.
                     </p>
-                    <div className="mt-8 flex flex-col items-center gap-3">
+                    <div className="mt-8 flex flex-col items-center justify-center gap-3 sm:flex-row">
                         <a href="/docs/quickstart" className="cta-button">
                             get started
+                        </a>
+                        <a
+                            href="https://github.com/sponsors/KessokuNet"
+                            className="cta-button-secondary"
+                        >
+                            <svg
+                                viewBox="0 0 16 16"
+                                fill="currentColor"
+                                className="size-4"
+                                aria-hidden="true"
+                            >
+                                <path d="M8 14.25 2.75 9a3.5 3.5 0 0 1 4.95-4.95L8 4.35l.3-.3A3.5 3.5 0 0 1 13.25 9L8 14.25Z" />
+                            </svg>
+                            sponsor
                         </a>
                         {/*<code className="rounded-lg border border-fd-border bg-fd-card px-4 py-2.5 font-mono text-sm text-fd-foreground">
                         wormhole client -p 8080:127.0.0.1:3000
@@ -289,9 +303,9 @@ export function Landing() {
                                 your ISP. no CGNAT headaches.
                                 <br />
                                 <br />
-                                wormhole punches through NAT and reaches out to a relay
-                                server. the relay publishes your service to the
-                                internet or a private site.
+                                wormhole punches through NAT and reaches out to
+                                a relay server. the relay publishes your service
+                                to the internet or a private site.
                                 <br />
                                 <br />
                                 the relay is an anonymizing reverse proxy.
